@@ -211,10 +211,12 @@ index c48c939..e17dc1d 100644
          let raw_value = event.value();
          if event.event_type() != evdev::EventType::ABSOLUTE {
              return raw_value as f64;
-@@ -519,6 +535,9 @@ impl EventTranslator {
+@@ -519,8 +535,11 @@ impl EventTranslator {
                  }
              }
-             ValueType::Trigger => normalize_unsigned_value(raw_value, info.minimum(), info.maximum()),
+             ValueType::Trigger => {
+                 normalize_unsigned_value(raw_value, info.minimum(), info.maximum())
+             }
 +            ValueType::JoystickX | ValueType::JoystickY if auto_center => {
 +                normalize_centered_value(raw_value, info)
 +            }
