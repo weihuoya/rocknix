@@ -3,7 +3,7 @@
 
 PKG_NAME="sway"
 PKG_LICENSE="MIT"
-PKG_SITE="https://swaywm.org/"
+PKG_SITE="https://github.com/weihuoya/sway"
 PKG_DEPENDS_TARGET="toolchain glib wayland wayland-protocols libdrm libxkbcommon libinput cairo pango libjpeg-turbo dbus json-c wlroots gdk-pixbuf swaybg foot bemenu xcb-util-wm xwayland xkbcomp libthai"
 PKG_LONGDESC="i3-compatible Wayland compositor"
 PKG_TOOLCHAIN="meson"
@@ -15,9 +15,9 @@ case ${DEVICE} in
     PKG_URL="https://github.com/swaywm/sway/archive/${PKG_VERSION}.zip"
     ;;
   *)
-    PKG_VERSION="1.12"
-    PKG_SHA256="a7b1becc217433c11c6284d36bcea0687b87b77b0ed26a384565292ec321f2b1"
-    PKG_URL="https://github.com/swaywm/sway/releases/download/${PKG_VERSION}/sway-${PKG_VERSION}.tar.gz"
+    PKG_VERSION="master"
+    PKG_SHA256=""
+    PKG_URL="https://github.com/weihuoya/sway/archive/${PKG_VERSION}.tar.gz"
     ;;
 esac
 
