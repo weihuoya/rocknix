@@ -1,0 +1,31 @@
+Subject: [PATCH] drm/msm: use cached-coherent memory for imported BOs
+Upstream-Status: Pending
+Reference: https://lists.freedesktop.org/archives/dri-devel/2020-November/286216.html
+---
+ drivers/gpu/drm/msm/msm_gem.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/msm_gem.c b/drivers/gpu/drm/msm/msm_gem.c
+--- a/drivers/gpu/drm/msm/msm_gem.c
++++ b/drivers/gpu/drm/msm/msm_gem.c
+@@ -1304,14 +1304,17 @@ struct drm_gem_object *msm_gem_import(struct drm_device *dev,
+ 				      struct sg_table *sgt)
+ {
+ 	struct msm_gem_object *msm_obj;
+ 	struct drm_gem_object *obj;
++	struct msm_drm_private *priv = dev->dev_private;
+ 	struct dma_buf *dmabuf = attach->dmabuf;
+ 	size_t size, npages;
+ 	int ret;
++	uint32_t flags = priv->has_cached_coherent ?
++			 MSM_BO_CACHED_COHERENT : MSM_BO_WC;
+ 
+ 	size = PAGE_ALIGN(dmabuf->size);
+ 
+-	ret = msm_gem_new_impl(dev, MSM_BO_WC, &obj);
++	ret = msm_gem_new_impl(dev, flags, &obj);
+ 	if (ret)
+ 		return ERR_PTR(ret);
+ 
+-- 
+2.51.0
