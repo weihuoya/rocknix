@@ -1,0 +1,244 @@
+name: Build less for SM8550
+
+on:
+  workflow_dispatch:
+    inputs:
+      DEVICE:
+        description: 'ROCKNIX device to build for'
+        required: false
+        type: string
+        default: 'SM8550'
+  workflow_call:
+    inputs:
+      DEVICE:
+        required: false
+        type: string
+        default: 'SM8550'
+jobs:
+  build-aarch64-less:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: write
+    env:
+      JAVA_HOME: /usr
+      PROJECT: ROCKNIX
+      DEVICE: ${{ inputs.DEVICE || 'SM8550' }}
+      ARCH: aarch64
+      DISABLE_COLORS: yes
+      CCACHE_COMPILERCHECK: content
+      CCACHE_COMPRESS: 1
+      CCACHE_COMPRESSLEVEL: 6
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Restore ccache
+        id: ccache-restore
+        uses: actions/cache/restore@v5
+        with:
+          path: build.ROCKNIX-${{ env.DEVICE }}.aarch64/.ccache
+          key: ccache-aarch64-${{ env.DEVICE }}-less-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-aarch64-${{ env.DEVICE }}-less-
+
+      - name: Download and extract fixed aarch64-toolchain
+        run: |
+          ASSET="toolchain-aarch64-SM8550-e389816a1bf7a28f.tar.zst"
+          URL_BASE="https://github.com/weihuoya/rocknix/releases/download/toolchain-aarch64-SM8550"
+          curl -L --fail --silent --show-error "${URL_BASE}/${ASSET}.aa" -o "${ASSET}.aa"
+          curl -L --fail --silent --show-error "${URL_BASE}/${ASSET}.ab" -o "${ASSET}.ab"
+          cat "${ASSET}.aa" "${ASSET}.ab" > "${ASSET}"
+          rm -f "${ASSET}.aa" "${ASSET}.ab"
+          tar --zstd -xf "${ASSET}"
+          rm -f "${ASSET}"
+
+      - name: Download and extract fixed rust
+        run: |
+          URL_BASE="https://github.com/weihuoya/rocknix/releases/download/rust-aarch64-${{ env.DEVICE }}"
+          ASSET="rust-aarch64-SM8550-1.99.0.tar.zst"
+          curl -L --fail --silent --show-error "${URL_BASE}/${ASSET}" -o "${ASSET}"
+          tar --zstd -xf "${ASSET}"
+          rm -f "${ASSET}"
+
+      - name: Build less merge package and dependencies
+        run: |
+          ./scripts/get_env > .env
+          (
+            while true; do
+              sleep 300
+              ELAPSED_MIN=$((SECONDS / 60))
+              ELAPSED_SEC=$((SECONDS % 60))
+              echo "[heartbeat] $(date -Iseconds) | elapsed: ${ELAPSED_MIN}m${ELAPSED_SEC}s"
+            done
+          ) &
+          HEARTBEAT_PID=$!
+          set -e
+          { docker run --init --env-file .env --rm --user $(id -u):$(id -g) -v ${PWD}:/work/rocknix -w /work/rocknix -e PWD=/work/rocknix "ghcr.io/rocknix/rocknix-build:latest" \
+            bash -c '
+              pkgs="less gawk diffutils patch libarchive squashfs-tools openssh sshpass git sed grep nftables iptables dnsmasq hostapd nmap iproute2 coreutils util-linux procps-ng findutils bc tree bzip2 xz inputplumber"
+              failed=""
+              for p in $pkgs; do
+                echo "=== Building $p:target ==="
+                ./scripts/build "$p:target" || failed="$failed $p"
+              done
+              if [ -n "$failed" ]; then
+                echo "FAILURE in packages:$failed" >&2
+                exit 1
+              fi
+            '; echo $? > docker_exit_code; } 2>&1 | tee output.log | grep -E --color=never --line-buffered "^GET|^UNPACK|^BUILD|^INSTALL|=== Building|FAILURE" || true
+          kill $HEARTBEAT_PID 2>/dev/null || true
+          exit_code=$(<docker_exit_code)
+          exit $exit_code
+
+      - name: Archive output.logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: output.logs (${{ env.DEVICE }}-aarch64-less)
+          path: |
+            output.log
+            ./build.ROCKNIX-${{ env.DEVICE }}.aarch64/.threads/logs/
+
+      - name: Clean ccache
+        run: |
+          export CCACHE_DIR=./build.ROCKNIX-${{ env.DEVICE }}.aarch64/.ccache
+          if command -v ccache &> /dev/null; then
+            ccache -s -v
+            ccache -M 4G
+            ccache -c
+            ccache -s -v
+            ccache -z
+          else
+            echo "ccache not found, skipping cleanup"
+          fi
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: build.ROCKNIX-${{ env.DEVICE }}.aarch64/.ccache
+          key: ccache-aarch64-${{ env.DEVICE }}-less-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Package less merge package
+        run: |
+          LESS_VERSION=$(grep '^PKG_VERSION=' projects/ROCKNIX/packages/sysutils/less/package.mk | cut -d'"' -f2)
+          STAGE="less-${{ env.DEVICE }}-${LESS_VERSION}"
+          mkdir -p "${STAGE}"
+
+          for pkgdir in build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/less-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/gawk-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/diffutils-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/patch-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/libarchive-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/squashfs-tools-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/openssh-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/sshpass-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/git-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/sed-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/grep-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/nftables-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/iptables-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/libnftnl-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/libmnl-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/jansson-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/dnsmasq-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/hostapd-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/nmap-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/iproute2-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/coreutils-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/util-linux-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/procps-ng-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/findutils-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/bc-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/tree-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/bzip2-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/xz-* \
+                        build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/inputplumber-*; do
+            [ -d "${pkgdir}" ] || continue
+            echo "Packaging: ${pkgdir}"
+            cp -a "${pkgdir}/." "${STAGE}/"
+          done
+          rm -f "${STAGE}/.rocknix-package"
+
+          ln -sf bsdtar "${STAGE}/usr/bin/tar"
+          ln -sf ncat "${STAGE}/usr/bin/nc"
+          ln -sf ../bin/chroot "${STAGE}/usr/sbin/chroot"
+
+          for bin in usr/bin/less usr/bin/gawk usr/bin/awk usr/bin/diff usr/bin/patch usr/bin/bsdtar usr/bin/tar usr/bin/mksquashfs usr/bin/unsquashfs usr/bin/ssh usr/sbin/sshd usr/bin/sshpass usr/bin/git usr/bin/sed usr/bin/grep usr/sbin/nft usr/sbin/xtables-nft-multi usr/sbin/iptables usr/sbin/dnsmasq usr/sbin/hostapd usr/sbin/hostapd_cli usr/bin/nmap usr/bin/nc usr/bin/ncat usr/sbin/ip usr/sbin/ss usr/sbin/bridge \
+                     usr/bin/ls usr/bin/cp usr/bin/mv usr/bin/rm usr/bin/cat usr/bin/chmod usr/bin/chown usr/bin/date usr/bin/dd usr/bin/df usr/bin/du usr/bin/env usr/bin/head usr/bin/tail usr/bin/stat usr/bin/ln usr/bin/readlink usr/bin/realpath usr/bin/seq usr/bin/sleep usr/bin/touch usr/bin/tr usr/bin/wc usr/bin/md5sum usr/bin/sha256sum usr/bin/install usr/bin/chroot usr/sbin/chroot usr/bin/sort usr/bin/truncate usr/bin/flock \
+                     usr/bin/bc usr/bin/find usr/bin/xargs usr/bin/bzip2 usr/bin/bunzip2 usr/bin/bzcat usr/bin/xz usr/bin/unxz usr/bin/xzcat usr/bin/tree \
+                     usr/bin/mount usr/bin/umount usr/bin/mountpoint usr/bin/dmesg usr/bin/lsblk usr/bin/unshare usr/bin/nsenter usr/sbin/hwclock usr/bin/logger usr/bin/eject usr/sbin/rfkill usr/bin/hexdump usr/bin/uuidgen usr/sbin/wipefs \
+                     usr/bin/pgrep usr/bin/pkill usr/bin/pidof usr/bin/kill usr/sbin/sysctl usr/bin/watch usr/bin/vmstat usr/bin/pmap usr/bin/pwdx \
+                     usr/bin/inputplumber; do
+            if [ ! -x "${STAGE}/${bin}" ]; then
+              echo "ERROR: ${bin} missing from package"
+              exit 1
+            fi
+            if ! file -Lb "${STAGE}/${bin}" | grep -q "ELF.*aarch64"; then
+              echo "ERROR: ${bin} is not an aarch64 ELF binary: $(file -Lb "${STAGE}/${bin}")"
+              exit 1
+            fi
+          done
+
+          if [ ! -x "${STAGE}/usr/lib/inputplumber/setfacl-shim/setfacl" ]; then
+            echo "ERROR: setfacl-shim missing from package"
+            exit 1
+          fi
+
+          if [ ! -x "${STAGE}/usr/bin/nping" ] && [ ! -x "${STAGE}/usr/sbin/nping" ]; then
+            echo "ERROR: nping missing from package"
+            exit 1
+          fi
+
+          if [ ! -f "${STAGE}/usr/lib/systemd/system/inputplumber.service" ]; then
+            echo "ERROR: inputplumber.service missing from package"
+            exit 1
+          fi
+
+          for lib in usr/lib/libnftables.so usr/lib/libnftnl.so usr/lib/libmnl.so usr/lib/libjansson.so; do
+            if ! compgen -G "${STAGE}/${lib}"* > /dev/null; then
+              echo "ERROR: ${lib} missing from package"
+              exit 1
+            fi
+          done
+
+          # gawk 只保留 inplace 扩展;缺了它 awk -i inplace 不可用,多出来的是没裁干净
+          if [ ! -f "${STAGE}/usr/lib/gawk/inplace.so" ]; then
+            echo "ERROR: usr/lib/gawk/inplace.so missing from package"
+            exit 1
+          fi
+          if [ -n "$(find "${STAGE}/usr/lib/gawk" -type f ! -name 'inplace.so' -print -quit)" ]; then
+            echo "ERROR: unexpected extra gawk extension in package"
+            find "${STAGE}/usr/lib/gawk" -type f ! -name 'inplace.so'
+            exit 1
+          fi
+
+          for bad in etc/ld.so.cache usr/bin/systemctl usr/sbin/init usr/lib/ld-linux-aarch64.so.1 usr/bin/busybox usr/bin/sh usr/bin/ash etc/passwd etc/shadow usr/cache/shadow; do
+            if [ -e "${STAGE}/${bad}" ]; then
+              echo "ERROR: base-system file leaked into package: ${bad}"
+              exit 1
+            fi
+          done
+
+          tar -czf "${STAGE}.tar.gz" -C "${STAGE}" .
+          echo "ASSET=${STAGE}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RELEASE_TAG="less-aarch64-${{ env.DEVICE }}"
+          gh release create "${RELEASE_TAG}" --title "less for ${{ env.DEVICE }}" --notes "Cross-compiled less merge package for ROCKNIX ${{ env.DEVICE }}: GNU less, gawk, diffutils, patch, sed, grep, coreutils, findutils (find/xargs), bc, bzip2, xz, bsdtar (libarchive, tar symlink), squashfs-tools, openssh, sshpass, git; util-linux mount/umount/lsblk/dmesg/unshare/nsenter/hwclock/flock and more; procps-ng pgrep/pkill/kill/sysctl/watch/vmstat and more; iproute2 ip/ss/bridge; nmap/ncat/nc/nping; nftables, iptables (nft backend), dnsmasq, hostapd; InputPlumber." --prerelease || true
+          gh release upload "${RELEASE_TAG}" "${{ env.ASSET }}" --clobber
+
+      - name: Upload new sources to mirror
+        if: always()
+        env:
+          GITHUB_API_TOKEN: ${{ secrets.CACHE_REPO_TOKEN }}
+        run: |
+          if [ -f sources/.upload_sources ]; then
+            ./scripts/upload_sources
+          fi

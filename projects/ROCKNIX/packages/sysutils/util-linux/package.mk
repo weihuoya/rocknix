@@ -58,7 +58,23 @@ PKG_CONFIGURE_OPTS_TARGET="${UTILLINUX_CONFIG_DEFAULT} \
                            --enable-blkdiscard \
                            --enable-schedutils \
                            --enable-lscpu \
-                           --enable-fallocate"
+                           --enable-fallocate \
+                           --enable-flock \
+                           --enable-mount \
+                           --enable-uuidgen \
+                           --enable-wipefs \
+                           --enable-mountpoint \
+                           --enable-unshare \
+                           --enable-nsenter \
+                           --enable-eject \
+                           --enable-hwclock \
+                           --enable-lsblk \
+                           --enable-whereis \
+                           --enable-dmesg \
+                           --enable-rename \
+                           --enable-logger \
+                           --enable-rfkill \
+                           --enable-hexdump"
 
 if [ "${SWAP_SUPPORT}" = "yes" ]; then
   PKG_CONFIGURE_OPTS_TARGET+=" --enable-swapon"

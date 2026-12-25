@@ -20,5 +20,10 @@ PKG_CONFIGURE_OPTS_TARGET="--enable-shared \
                            --enable-symbol-versions=yes"
 
 post_makeinstall_target() {
-  rm -rf ${INSTALL}/usr/bin
+  for f in ${INSTALL}/usr/bin/*; do
+    case "$(basename "${f}")" in
+      xz|unxz|xzcat) ;;
+      *) rm -f "${f}" ;;
+    esac
+  done
 }

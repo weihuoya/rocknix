@@ -3,13 +3,17 @@
 
 . ${ROOT}/packages/tools/procps-ng/package.mk
 
-PKG_MAKE_OPTS_TARGET="src/free src/top/top src/ps/pscommand library/libproc2.la library/libproc2.pc"
+PKG_MAKE_OPTS_TARGET="src/free src/top/top src/ps/pscommand src/pgrep src/pkill src/pmap src/pwdx src/watch src/vmstat src/pidof src/kill src/sysctl library/libproc2.la library/libproc2.pc"
 
 makeinstall_target() {
-  mkdir -p ${INSTALL}/usr/bin
+  mkdir -p ${INSTALL}/usr/bin ${INSTALL}/usr/sbin
     cp -P ${PKG_BUILD}/.${TARGET_NAME}/src/free ${INSTALL}/usr/bin
     cp -P ${PKG_BUILD}/.${TARGET_NAME}/src/top/top ${INSTALL}/usr/bin
     cp -P ${PKG_BUILD}/.${TARGET_NAME}/src/ps/pscommand ${INSTALL}/usr/bin/ps
+    for bin in pgrep pkill pmap pwdx watch vmstat pidof kill; do
+      cp -P ${PKG_BUILD}/.${TARGET_NAME}/src/${bin} ${INSTALL}/usr/bin/${bin}
+    done
+    cp -P ${PKG_BUILD}/.${TARGET_NAME}/src/sysctl ${INSTALL}/usr/sbin/sysctl
 
   make DESTDIR=${SYSROOT_PREFIX} -j1 ${PKG_MAKEINSTALL_OPTS_TARGET}
 
