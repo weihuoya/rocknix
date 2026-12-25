@@ -23,7 +23,7 @@ case ${DEVICE} in
     PKG_VERSION="7.3.11"
     PKG_SHA256="8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e"
     PKG_URL="https://www.kernel.org/pub/linux/kernel/v${PKG_VERSION/.*/}.x/${PKG_NAME}-${PKG_VERSION}.tar.xz"
-    PKG_PATCH_DIRS+=" 7.3"
+    PKG_PATCH_DIRS="${LINUX} ${DEVICE} default"
     ;;
   SM7675)
     PKG_VERSION="66fca582bc040f959280a73546b35dc264697185"
