@@ -30,39 +30,57 @@ jobs:
       CCACHE_COMPILERCHECK: content
       CCACHE_COMPRESS: 1
       CCACHE_COMPRESSLEVEL: 6
+      CCACHE_MAXSIZE: 1G
       CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
     steps:
-      - name: Maximize build space
-        uses: justinthelaw/maximize-github-runner-space@v0.9.0
-        with:
-          skip-components: docker-engine,gh-cli
-
       - uses: actions/checkout@v6
         with:
           fetch-depth: 1
 
-      - name: Restore ccache
-        id: ccache-restore
-        uses: actions/cache/restore@v5
-        with:
-          path: build.ROCKNIX-${{ env.DEVICE }}.aarch64/.ccache
-          key: ccache-aarch64-${{ env.DEVICE }}-sway-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            ccache-aarch64-${{ env.DEVICE }}-sway-
-
       - name: Download and extract fixed aarch64-toolchain
         run: |
+          set -o pipefail
           ASSET="toolchain-aarch64-SM8550-e389816a1bf7a28f.tar.zst"
           URL_BASE="https://github.com/weihuoya/rocknix/releases/download/toolchain-aarch64-SM8550"
-          curl -L --fail --silent --show-error "${URL_BASE}/${ASSET}.aa" -o "${ASSET}.aa"
-          curl -L --fail --silent --show-error "${URL_BASE}/${ASSET}.ab" -o "${ASSET}.ab"
-          cat "${ASSET}.aa" "${ASSET}.ab" > "${ASSET}"
+          curl -L --fail --silent --show-error "${URL_BASE}/${ASSET}.aa" -o "${ASSET}.aa" &
+          CURL_A_PID=$!
+          curl -L --fail --silent --show-error "${URL_BASE}/${ASSET}.ab" -o "${ASSET}.ab" &
+          CURL_B_PID=$!
+          wait "${CURL_A_PID}"
+          wait "${CURL_B_PID}"
+          cat "${ASSET}.aa" "${ASSET}.ab" | tar -I 'zstd -T0 -d' -xf -
           rm -f "${ASSET}.aa" "${ASSET}.ab"
-          tar --zstd -xf "${ASSET}"
-          rm -f "${ASSET}"
+
+      - name: Record base toolchain files
+        run: |
+          find "./build.ROCKNIX-${{ env.DEVICE }}.aarch64/toolchain" \( -type f -o -type l \) | LC_ALL=C sort > toolchain-before.txt
+
+      - name: Restore sway deps and ccache caches
+        run: |
+          URL_BASE="https://github.com/${{ github.repository_owner }}/rocknix/releases/download/sway-aarch64-${{ env.DEVICE }}"
+          DEPS_ASSET="sway-deps-aarch64-${{ env.DEVICE }}.tar.zst"
+          CCACHE_ASSET="ccache-aarch64-${{ env.DEVICE }}-sway.tar.zst"
+          if curl -L --fail --silent --show-error "${URL_BASE}/${DEPS_ASSET}" -o "${DEPS_ASSET}.tmp"; then
+            tar --zstd -xf "${DEPS_ASSET}.tmp"
+            rm -f "${DEPS_ASSET}.tmp"
+          else
+            rm -f "${DEPS_ASSET}.tmp"
+            echo "No sway deps snapshot found; dependencies will be built and cached."
+          fi
+          if curl -L --fail --silent --show-error "${URL_BASE}/${CCACHE_ASSET}" -o "${CCACHE_ASSET}.tmp"; then
+            tar --zstd -xf "${CCACHE_ASSET}.tmp"
+            rm -f "${CCACHE_ASSET}.tmp"
+          else
+            rm -f "${CCACHE_ASSET}.tmp"
+            echo "No sway ccache archive found."
+          fi
 
       - name: Build json-c, sway and gamescope
         run: |
+          BUILD_REL="build.ROCKNIX-${DEVICE}.aarch64"
+          for pkg in json-c sway wlroots libxkbcommon libdrm mesa swaybg foot bemenu grim gamescope; do
+            rm -f "${BUILD_REL}/.stamps/${pkg}/build_target"
+          done
           ./scripts/get_env > .env
           (
             while true; do
@@ -73,12 +91,10 @@ jobs:
             done
           ) &
           HEARTBEAT_PID=$!
-          set -e
-          { docker run --init --env-file .env --rm --user $(id -u):$(id -g) -v ${PWD}:/work/rocknix -w /work/rocknix -e PWD=/work/rocknix "ghcr.io/rocknix/rocknix-build:latest" \
-            bash -c "./scripts/build json-c:target && ./scripts/build sway:target && ./scripts/build grim:target && ./scripts/build gamescope:target"; echo $? > docker_exit_code; } 2>&1 | tee output.log | grep -E --color=never --line-buffered "^GET|^UNPACK|^BUILD|^INSTALL" || true
-          kill $HEARTBEAT_PID 2>/dev/null || true
-          exit_code=$(<docker_exit_code)
-          exit $exit_code
+          trap 'kill "$HEARTBEAT_PID" 2>/dev/null || true' EXIT
+          set -o pipefail
+          docker run --init --env-file .env --rm --user $(id -u):$(id -g) -v ${PWD}:/work/rocknix -w /work/rocknix -e PWD=/work/rocknix "ghcr.io/rocknix/rocknix-build:latest" \
+            bash -c "./scripts/build json-c:target && ./scripts/build sway:target && ./scripts/build grim:target && ./scripts/build gamescope:target" 2>&1 | tee output.log
 
       - name: Archive output.logs on failure
         if: failure()
@@ -88,26 +104,6 @@ jobs:
           path: |
             output.log
             ./build.ROCKNIX-${{ env.DEVICE }}.aarch64/.threads/logs/
-
-      - name: Clean ccache
-        run: |
-          export CCACHE_DIR=./build.ROCKNIX-${{ env.DEVICE }}.aarch64/.ccache
-          if command -v ccache &> /dev/null; then
-            ccache -s -v
-            ccache -M 4G
-            ccache -c
-            ccache -s -v
-            ccache -z
-          else
-            echo "ccache not found, skipping cleanup"
-          fi
-
-      - name: Save ccache
-        if: always()
-        uses: actions/cache/save@v5
-        with:
-          path: build.ROCKNIX-${{ env.DEVICE }}.aarch64/.ccache
-          key: ccache-aarch64-${{ env.DEVICE }}-sway-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Package sway
         run: |
@@ -124,6 +120,7 @@ jobs:
             build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/wlroots-* \
             build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/libxkbcommon-* \
             build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/libdrm-* \
+            build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/mesa-* \
             build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/swaybg-* \
             build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/foot-* \
             build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/bemenu-* \
@@ -148,6 +145,12 @@ jobs:
           # replaced it with kwin-screenshot and dropped the package).
           ls "${STAGE}"/usr/bin/grim > /dev/null 2>&1 || {
             echo "ERROR: grim missing from package"
+            exit 1
+          }
+
+          # Mesa carries the turnip patches and must ship in the tarball.
+          ls "${STAGE}"/usr/lib/libvulkan_freedreno.so > /dev/null 2>&1 || {
+            echo "ERROR: libvulkan_freedreno.so missing from package"
             exit 1
           }
 
@@ -176,3 +179,35 @@ jobs:
           RELEASE_TAG="sway-aarch64-${{ env.DEVICE }}"
           gh release create "${RELEASE_TAG}" --title "sway for ${{ env.DEVICE }}" --notes "Cross-compiled sway and dependencies for ROCKNIX ${{ env.DEVICE }}." --prerelease || true
           gh release upload "${RELEASE_TAG}" "${{ env.ASSET }}" --clobber
+
+      - name: Upload sway deps and ccache caches
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BUILD_REL="build.ROCKNIX-${DEVICE}.aarch64"
+          if [ ! -f toolchain-before.txt ] || [ ! -d "${BUILD_REL}/.stamps" ] || \
+             [ ! -d "${BUILD_REL}/toolchain/aarch64-rocknix-linux-gnu/sysroot" ] || \
+             [ ! -x "${BUILD_REL}/toolchain/bin/ccache" ]; then
+            echo "Toolchain or build cache directories missing; skipping cache upload."
+            exit 0
+          fi
+          set -e
+          docker run --init --rm --user $(id -u):$(id -g) -v "${PWD}:/work/rocknix" -w /work/rocknix \
+            "ghcr.io/rocknix/rocknix-build:latest" \
+            bash -c "export CCACHE_DIR=/work/rocknix/${BUILD_REL}/.ccache; CCACHE=/work/rocknix/${BUILD_REL}/toolchain/bin/ccache; \$CCACHE -M 1G && \$CCACHE -c && \$CCACHE -s"
+
+          find "./${BUILD_REL}/toolchain" \( -type f -o -type l \) | LC_ALL=C sort > toolchain-after.txt
+          LC_ALL=C comm -13 toolchain-before.txt toolchain-after.txt > toolchain-added.txt
+
+          DEPS_ASSET="sway-deps-aarch64-${{ env.DEVICE }}.tar.zst"
+          CCACHE_ASSET="ccache-aarch64-${{ env.DEVICE }}-sway.tar.zst"
+          tar --zstd -cf "${DEPS_ASSET}" -T toolchain-added.txt \
+            "./${BUILD_REL}/.stamps/" \
+            "./${BUILD_REL}/toolchain/aarch64-rocknix-linux-gnu/sysroot/"
+          tar --zstd -cf "${CCACHE_ASSET}" "./${BUILD_REL}/.ccache"
+          rm -f toolchain-before.txt toolchain-after.txt toolchain-added.txt
+
+          RELEASE_TAG="sway-aarch64-${{ env.DEVICE }}"
+          gh release create "${RELEASE_TAG}" --title "sway for ${{ env.DEVICE }}" --notes "Cross-compiled sway and dependencies for ROCKNIX ${{ env.DEVICE }}." --prerelease || true
+          gh release upload "${RELEASE_TAG}" "${DEPS_ASSET}" "${CCACHE_ASSET}" --clobber

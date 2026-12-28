@@ -1,0 +1,36 @@
+From 1887da10a6e716862fa144d364a6e31705b33573 Mon Sep 17 00:00:00 2001
+From: Dhruv Mark Collins <mark@igalia.com>
+Date: Mon, 5 Oct 2026 13:31:57 +0000
+Subject: [PATCH] tu: Fix inverted variable-descriptor check in
+ can_speculate_descriptor_load
+
+The variable-count binding is always the last one, and a set only backs it
+up to the count it was allocated with, so a constant index below the
+layout's array size can still read past the end of the set. The check was
+meant to refuse speculation on that binding, but it refuses it on every
+other binding in the layout and permits it on exactly that one.
+
+Fixes: e14b425cb702 ("tu: Correctly set speculatability")
+Signed-off-by: Dhruv Mark Collins <mark@igalia.com>
+Assisted-by: Claude Code (Opus 5.5)
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44909>
+---
+ src/freedreno/vulkan/tu_shader.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 984a02a3..ef6854ef 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -550,7 +550,7 @@ can_speculate_descriptor_load(nir_src array_index,
+ {
+    return nir_src_is_const(array_index) &&
+        (!set_layout->has_variable_descriptors ||
+-        binding == set_layout->binding_count - 1) &&
++        binding != set_layout->binding_count - 1) &&
+        nir_src_as_uint(array_index) < set_layout->binding[binding].array_size;
+ }
+ 
+-- 
+2.98.0
+

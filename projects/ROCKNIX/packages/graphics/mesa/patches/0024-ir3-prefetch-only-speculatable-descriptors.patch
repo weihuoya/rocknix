@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhangwei <zwdreams@gmail.com>
+Date: Mon, 28 Dec 2026 20:05:00 +0800
+Subject: [PATCH] ir3: Prefetch only speculatable descriptors
+
+Generated-by: LLM
+Signed-off-by: zhangwei <zwdreams@gmail.com>
+---
+ src/freedreno/ir3/ir3_nir_opt_preamble.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -805,6 +805,9 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+             (!descs[0] || is_descriptor_prefetch_speculatable(descs[0])) &&
+             (!descs[1] || is_descriptor_prefetch_speculatable(descs[1]));
+ 
++         if (!is_speculatable)
++            continue;
++
+          /* If the preamble hasn't been created then this descriptor isn't a
+           * duplicate and we will definitely insert an instruction, so create
+           * the preamble if it hasn't already been created.

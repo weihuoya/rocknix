@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Build Mesa for SM8550
+
+on:
+  workflow_dispatch:
+    inputs:
+      DEVICE:
+        description: 'ROCKNIX device to build for'
+        required: false
+        type: string
+        default: 'SM8550'
+  workflow_call:
+    inputs:
+      DEVICE:
+        required: false
+        type: string
+        default: 'SM8550'
+
+jobs:
+  build-aarch64-mesa:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: write
+    env:
+      JAVA_HOME: /usr
+      PROJECT: ROCKNIX
+      DEVICE: ${{ inputs.DEVICE || 'SM8550' }}
+      ARCH: aarch64
+      DISABLE_COLORS: yes
+      CCACHE_COMPILERCHECK: content
+      CCACHE_COMPRESS: 1
+      CCACHE_COMPRESSLEVEL: 6
+      CCACHE_MAXSIZE: 1G
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Download and extract fixed aarch64-toolchain
+        run: |
+          set -o pipefail
+          ASSET="toolchain-aarch64-SM8550-e389816a1bf7a28f.tar.zst"
+          URL_BASE="https://github.com/weihuoya/rocknix/releases/download/toolchain-aarch64-SM8550"
+          curl -L --fail --silent --show-error "${URL_BASE}/${ASSET}.aa" -o "${ASSET}.aa" &
+          CURL_A_PID=$!
+          curl -L --fail --silent --show-error "${URL_BASE}/${ASSET}.ab" -o "${ASSET}.ab" &
+          CURL_B_PID=$!
+          wait "${CURL_A_PID}"
+          wait "${CURL_B_PID}"
+          cat "${ASSET}.aa" "${ASSET}.ab" | tar -I 'zstd -T0 -d' -xf -
+          rm -f "${ASSET}.aa" "${ASSET}.ab"
+
+      - name: Record base toolchain files
+        run: |
+          find "./build.ROCKNIX-${{ env.DEVICE }}.aarch64/toolchain" \( -type f -o -type l \) | LC_ALL=C sort > toolchain-before.txt
+
+      - name: Restore Mesa deps and ccache caches
+        run: |
+          URL_BASE="https://github.com/${{ github.repository_owner }}/rocknix/releases/download/mesa-aarch64-${{ env.DEVICE }}"
+          DEPS_ASSET="mesa-deps-aarch64-${{ env.DEVICE }}.tar.zst"
+          CCACHE_ASSET="ccache-aarch64-${{ env.DEVICE }}-mesa.tar.zst"
+          if curl -L --fail --silent --show-error "${URL_BASE}/${DEPS_ASSET}" -o "${DEPS_ASSET}.tmp"; then
+            tar --zstd -xf "${DEPS_ASSET}.tmp"
+            rm -f "${DEPS_ASSET}.tmp"
+          else
+            rm -f "${DEPS_ASSET}.tmp"
+            echo "No Mesa deps snapshot found; dependencies will be built and cached."
+          fi
+          if curl -L --fail --silent --show-error "${URL_BASE}/${CCACHE_ASSET}" -o "${CCACHE_ASSET}.tmp"; then
+            tar --zstd -xf "${CCACHE_ASSET}.tmp"
+            rm -f "${CCACHE_ASSET}.tmp"
+          else
+            rm -f "${CCACHE_ASSET}.tmp"
+            echo "No Mesa ccache archive found."
+          fi
+
+      - name: Build Mesa
+        run: |
+          BUILD_REL="build.ROCKNIX-${DEVICE}.aarch64"
+          rm -rf "${BUILD_REL}/.stamps/mesa"
+          ./scripts/get_env > .env
+          (
+            while true; do
+              sleep 300
+              ELAPSED_MIN=$((SECONDS / 60))
+              ELAPSED_SEC=$((SECONDS % 60))
+              echo "[heartbeat] $(date -Iseconds) | elapsed: ${ELAPSED_MIN}m${ELAPSED_SEC}s"
+            done
+          ) &
+          HEARTBEAT_PID=$!
+          trap 'kill "$HEARTBEAT_PID" 2>/dev/null || true' EXIT
+          set -o pipefail
+          docker run --init --env-file .env --rm --user $(id -u):$(id -g) -v ${PWD}:/work/rocknix -w /work/rocknix -e PWD=/work/rocknix "ghcr.io/rocknix/rocknix-build:latest" \
+            bash -c "./scripts/build mesa:target" 2>&1 | tee output.log
+
+      - name: Archive output.logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: output.logs (${{ env.DEVICE }}-aarch64-mesa)
+          path: |
+            output.log
+            ./build.ROCKNIX-${{ env.DEVICE }}.aarch64/.threads/logs/
+
+      - name: Package Mesa
+        run: |
+          set -e
+          MESA_VERSION=$(grep '^PKG_VERSION=' projects/ROCKNIX/packages/graphics/mesa/package.mk | cut -d'"' -f2)
+          STAGE="mesa-${{ env.DEVICE }}-${MESA_VERSION}"
+          mkdir -p "${STAGE}"
+          for pkgdir in build.ROCKNIX-${{ env.DEVICE }}.aarch64/install_pkg/mesa-*; do
+            [ -d "${pkgdir}" ] || continue
+            echo "Packaging: ${pkgdir}"
+            cp -a "${pkgdir}/." "${STAGE}/"
+          done
+          test -f "${STAGE}/usr/lib/libvulkan_freedreno.so"
+          file -Lb "${STAGE}/usr/lib/libvulkan_freedreno.so" | grep -q 'ELF.*aarch64'
+          tar -czf "${STAGE}.tar.gz" -C "${STAGE}" .
+          sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          echo "ASSET=${STAGE}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Upload Mesa to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RELEASE_TAG="mesa-aarch64-${{ env.DEVICE }}"
+          gh release create "${RELEASE_TAG}" --title "Mesa for ${{ env.DEVICE }}" --notes "Cross-compiled Mesa for ROCKNIX ${{ env.DEVICE }}." --prerelease || true
+          gh release upload "${RELEASE_TAG}" "${{ env.ASSET }}" "${{ env.ASSET }}.sha256" --clobber
+
+      - name: Upload Mesa deps and ccache caches
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BUILD_REL="build.ROCKNIX-${DEVICE}.aarch64"
+          if [ ! -f toolchain-before.txt ] || [ ! -d "${BUILD_REL}/.stamps" ] || \
+             [ ! -d "${BUILD_REL}/toolchain/aarch64-rocknix-linux-gnu/sysroot" ] || \
+             [ ! -x "${BUILD_REL}/toolchain/bin/ccache" ]; then
+            echo "Toolchain or build cache directories missing; skipping cache upload."
+            exit 0
+          fi
+          set -e
+          docker run --init --rm --user $(id -u):$(id -g) -v "${PWD}:/work/rocknix" -w /work/rocknix \
+            "ghcr.io/rocknix/rocknix-build:latest" \
+            bash -c "export CCACHE_DIR=/work/rocknix/${BUILD_REL}/.ccache; CCACHE=/work/rocknix/${BUILD_REL}/toolchain/bin/ccache; \$CCACHE -M 1G && \$CCACHE -c && \$CCACHE -s"
+
+          find "./${BUILD_REL}/toolchain" \( -type f -o -type l \) | LC_ALL=C sort > toolchain-after.txt
+          LC_ALL=C comm -13 toolchain-before.txt toolchain-after.txt > toolchain-added.txt
+
+          DEPS_ASSET="mesa-deps-aarch64-${{ env.DEVICE }}.tar.zst"
+          CCACHE_ASSET="ccache-aarch64-${{ env.DEVICE }}-mesa.tar.zst"
+          tar --zstd -cf "${DEPS_ASSET}" -T toolchain-added.txt \
+            "./${BUILD_REL}/.stamps/" \
+            "./${BUILD_REL}/toolchain/aarch64-rocknix-linux-gnu/sysroot/"
+          tar --zstd -cf "${CCACHE_ASSET}" "./${BUILD_REL}/.ccache"
+          rm -f toolchain-before.txt toolchain-after.txt toolchain-added.txt
+
+          RELEASE_TAG="mesa-aarch64-${{ env.DEVICE }}"
+          gh release create "${RELEASE_TAG}" --title "Mesa for ${{ env.DEVICE }}" --notes "Cross-compiled Mesa for ROCKNIX ${{ env.DEVICE }}." --prerelease || true
+          gh release upload "${RELEASE_TAG}" "${DEPS_ASSET}" "${CCACHE_ASSET}" --clobber
