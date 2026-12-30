@@ -1,0 +1,39 @@
+Subject: [PATCH] arm64: dts: qcom: qcs8550-ayaneo: use upstream uart11 node
+
+---
+
+diff --git a/arch/arm64/boot/dts/qcom/qcs8550-ayaneo-pocket-common.dtsi b/arch/arm64/boot/dts/qcom/qcs8550-ayaneo-pocket-common.dtsi
+--- a/arch/arm64/boot/dts/qcom/qcs8550-ayaneo-pocket-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/qcs8550-ayaneo-pocket-common.dtsi
+@@ -867,25 +867,12 @@
+ 
+ &qupv3_id_1 {
+ 	status = "okay";
+-
+-	/* AYANEO Controller serial interface */
+-	uart11: uart@88c000 {
+-		compatible = "qcom,geni-uart";
+-		reg = <0 0x0088c000 0 0x4000>;
+-		clock-names = "se";
+-		clocks = <&gcc GCC_QUPV3_WRAP2_S3_CLK>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&qup_uart11_default>;
+-		interrupts = <GIC_SPI 585 IRQ_TYPE_LEVEL_HIGH 0>;
+-		interconnects = <&clk_virt MASTER_QUP_CORE_2 QCOM_ICC_TAG_ALWAYS
+-						 &clk_virt SLAVE_QUP_CORE_2 QCOM_ICC_TAG_ALWAYS>,
+-						<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+-						&config_noc SLAVE_QUP_2 QCOM_ICC_TAG_ACTIVE_ONLY>;
+-		interconnect-names = "qup-core", "qup-config";
+-		operating-points-v2 = <&qup_opp_table_100mhz>;
+-		power-domains = <&rpmhpd RPMHPD_CX>;
+-		status = "okay";
+-	};
++};
++
++/* AYANEO Controller serial interface */
++&uart11 {
++	operating-points-v2 = <&qup_opp_table_100mhz>;
++	status = "okay";
+ };
+ 
+ &remoteproc_adsp {

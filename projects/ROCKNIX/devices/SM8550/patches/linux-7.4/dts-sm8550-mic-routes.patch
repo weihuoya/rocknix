@@ -1,0 +1,40 @@
+From: Armada <noreply@armada.local>
+Subject: [PATCH] arm64: dts: qcom: route SM8550 AYN and Retroid microphones
+
+Route built-in and headset microphones for the AYN Odin 2 family and the Retroid Pocket 6 and Nova.
+---
+
+diff --git a/arch/arm64/boot/dts/qcom/qcs8550-ayn-common.dtsi b/arch/arm64/boot/dts/qcom/qcs8550-ayn-common.dtsi
+--- a/arch/arm64/boot/dts/qcom/qcs8550-ayn-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/qcs8550-ayn-common.dtsi
+@@ -226,7 +226,9 @@
+ 				"IN1_HPHL", "HPHL_OUT",
+ 				"IN2_HPHR", "HPHR_OUT",
+ 				"AMIC2", "MIC BIAS2",
+-				"TX SWR_INPUT1", "ADC2_OUTPUT";
++				"TX SWR_INPUT1", "ADC2_OUTPUT",
++				"DMIC3", "MIC BIAS3",
++				"TX SWR_INPUT7", "DMIC3_OUTPUT";
+ 
+ 		speaker-i2s-dai-link {
+ 			link-name = "Primary MI2S Playback";
+diff --git a/arch/arm64/boot/dts/qcom/qcs8550-retroidpocket-rp6.dts b/arch/arm64/boot/dts/qcom/qcs8550-retroidpocket-rp6.dts
+--- a/arch/arm64/boot/dts/qcom/qcs8550-retroidpocket-rp6.dts
++++ b/arch/arm64/boot/dts/qcom/qcs8550-retroidpocket-rp6.dts
+@@ -180,6 +180,16 @@
+ 	};
+ };
+ 
++&{/sound} {
++	audio-routing =
++			"IN1_HPHL", "HPHL_OUT",
++			"IN2_HPHR", "HPHR_OUT",
++			"AMIC2", "MIC BIAS2",
++			"TX SWR_INPUT1", "ADC2_OUTPUT",
++			"DMIC7", "MIC BIAS4",
++			"TX SWR_INPUT10", "DMIC7_OUTPUT";
++};
++
+ &{/gpio-keys} {
+ 	pinctrl-0 = <&volume_up_n>, <&paddle_keys_default>;
+ 

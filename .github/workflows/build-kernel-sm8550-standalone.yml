@@ -1,0 +1,139 @@
+name: Build standalone Linux 7.4 kernel for SM8550
+
+on:
+  push:
+    branches:
+      - sm8550-linux-7.4-standalone
+  workflow_dispatch:
+    inputs:
+      base_kernel_asset:
+        description: Existing kernel-SM8550 asset used to source initramfs and firmware
+        type: string
+        default: kernel-SM8550-7.3.11.tar.zst
+      upload_release:
+        description: Upload kernel-SM8550-7.4.tar.zst to the kernel-SM8550 release tag
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-kernel-sm8550-standalone:
+    runs-on: ubuntu-24.04
+    env:
+      JAVA_HOME: /usr
+      DISABLE_COLORS: yes
+      KERNEL_VERSION: "7.4"
+      BASE_KERNEL_ASSET: ${{ inputs.base_kernel_asset || 'kernel-SM8550-7.3.11.tar.zst' }}
+    steps:
+      - name: Maximize build space
+        uses: justinthelaw/maximize-github-runner-space@v0.9.0
+        with:
+          skip-components: docker-engine,gh-cli
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Download and extract fixed aarch64-toolchain
+        run: |
+          ASSET="toolchain-aarch64-SM8550-e389816a1bf7a28f.tar.zst"
+          URL_BASE="https://github.com/weihuoya/rocknix/releases/download/toolchain-aarch64-SM8550"
+          curl -L --fail --silent --show-error "${URL_BASE}/${ASSET}.aa" -o "${ASSET}.aa"
+          curl -L --fail --silent --show-error "${URL_BASE}/${ASSET}.ab" -o "${ASSET}.ab"
+          cat "${ASSET}.aa" "${ASSET}.ab" > "${ASSET}"
+          rm -f "${ASSET}.aa" "${ASSET}.ab"
+          tar --zstd -xf "${ASSET}"
+          rm -f "${ASSET}"
+
+      - name: Restore official Rust toolchain cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kernel-rust
+          key: kernel-rust-1.101.0-x86_64-unknown-linux-gnu-v2
+
+      - name: Restore bindgen binary cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kernel-bindgen
+          key: kernel-bindgen-0.72.1-x86_64-v1
+
+      - name: Restore base initramfs and firmware cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/sm8550-standalone-kernel/base-cache
+          key: sm8550-kernel-base-${{ env.BASE_KERNEL_ASSET }}
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/ccache-sm8550
+          key: ccache-standalone-sm8550-7.4-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-standalone-sm8550-7.4-
+
+      - name: Build standalone Linux 7.4 kernel
+        id: build
+        env:
+          RUST_HOME: ${{ runner.temp }}/kernel-rust
+          BINDGEN_HOME: ${{ runner.temp }}/kernel-bindgen
+          CCACHE_DIR: ${{ runner.temp }}/ccache-sm8550
+          WORK_ROOT: ${{ runner.temp }}/sm8550-standalone-kernel
+          OUT_DIR: ${{ github.workspace }}/standalone-kernel-out
+        run: |
+          set -o pipefail
+          bash scripts/build-kernel-sm8550-standalone.sh 2>&1 | tee build-standalone.log
+
+      - name: Clean and save ccache
+        if: always()
+        run: |
+          if command -v ccache >/dev/null 2>&1; then
+            ccache --set-config max_size=2G || true
+            ccache -c || true
+          fi
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/ccache-sm8550
+          key: ccache-standalone-sm8550-7.4-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save official Rust toolchain cache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/kernel-rust
+          key: kernel-rust-1.101.0-x86_64-unknown-linux-gnu-v2
+
+      - name: Save bindgen binary cache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/kernel-bindgen
+          key: kernel-bindgen-0.72.1-x86_64-v1
+
+      - name: Save base initramfs and firmware cache
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/sm8550-standalone-kernel/base-cache
+          key: sm8550-kernel-base-${{ env.BASE_KERNEL_ASSET }}
+
+      - name: Upload kernel to release
+        if: inputs.upload_release || github.event_name != 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: ${{ github.workspace }}/standalone-kernel-out
+        run: |
+          set -e
+          RELEASE_TAG="kernel-SM8550"
+          gh release create "${RELEASE_TAG}" --title "kernel for SM8550" --notes "Cross-compiled kernel for ROCKNIX SM8550." --prerelease || true
+          gh release upload "${RELEASE_TAG}" "${{ steps.build.outputs.asset_name }}" --clobber
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-SM8550-${{ steps.build.outputs.kver }}
+          path: ${{ steps.build.outputs.asset_path }}
