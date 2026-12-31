@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhangwei <zwdreams@gmail.com>
+Date: Thu, 31 Dec 2026 17:00:00 +0800
+Subject: [PATCH] tu: fix rasterization-order attachment access on a7xx
+
+On a7xx/a8xx (has_coherent_ubwc_flag_caches), whenever a pass runs in
+sysmem mode (autotune, TU_DEBUG=sysmem, feedback loops, or GMEM overflow), a
+preceding draw or vkCmdClearAttachments without
+RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT runs with
+SINGLE_PRIM_MODE = NO_FLUSH and leaves writes dirty in the CCU caches. A
+subsequent ordered draw (FLUSH_PER_OVERLAP) then reads stale data through
+TP/UCHE, producing diagonal-cut icon and checkerboard tile corruption.
+
+Track unordered draws/clears vs. ordered draws in tu_render_pass_state
+(including secondary command buffer merges) and emit a sysmem-only
+(CP_COND_REG_EXEC_0_SYSMEM) CCU clean + UCHE invalidate + WFI before
+transitioning from an unordered writer to an ordered reader.
+
+The GMEM-mode ordering fix for the same transition follows in the next
+patch. Unlike the upstream patch this backport leaves the GMEM/sysmem choice
+for rasterization-order passes to the per-GPU autotune cost model, as both
+modes are ordered correctly here.
+
+Backport of the iDroid patch (ghost) for Mesa 26.2.4.
+
+Signed-off-by: zhangwei <zwdreams@gmail.com>
+---
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 387c7d5..63bbe6f 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -4929,6 +4929,8 @@ tu_CmdClearAttachments(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
++   cmd->state.rp.has_unordered_draw = true;
++
+    for (uint32_t j = 0; j < attachmentCount; j++) {
+       if ((pAttachments[j].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0)
+          continue;
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 6cf3050..509cdb0 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6163,10 +6163,38 @@ tu_flush_for_stage(struct tu_cache_state *cache,
+    }
+ }
+ 
++template <chip CHIP>
+ void
+-tu_render_pass_state_merge(struct tu_render_pass_state *dst,
+-                           const struct tu_render_pass_state *src)
++tu_emit_sysmem_rast_order_flush(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
++   /* In sysmem mode, a preceding draw without
++    * VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT
++    * runs with SINGLE_PRIM_MODE = NO_FLUSH and leaves writes in the CCU caches.
++    * Flush CCU and invalidate UCHE before an ordered draw reads attachments
++    * via TP/UCHE; skip completely in GMEM mode.
++    */
++   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
++                          CP_COND_REG_EXEC_0_SYSMEM);
++   tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_COLOR);
++   tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_DEPTH);
++   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
++   tu_cs_emit_wfi(cs);
++   tu_cond_exec_end(cs);
++}
++TU_GENX(tu_emit_sysmem_rast_order_flush);
++
++void
++tu_render_pass_state_merge(struct tu_cmd_buffer *cmd,
++                           struct tu_render_pass_state *dst,
++                           const struct tu_render_pass_state *src,
++                           struct tu_cs *cs)
++{
++   if (dst->has_unordered_draw && src->has_ordered_draw) {
++      TU_CALLX(cmd->device, tu_emit_sysmem_rast_order_flush)(cmd, cs);
++   }
++   dst->has_ordered_draw |= src->has_ordered_draw;
++   dst->has_unordered_draw =
++      src->has_unordered_draw || (dst->has_unordered_draw && !src->has_ordered_draw);
+    dst->xfb_used |= src->xfb_used;
+    dst->has_tess |= src->has_tess;
+    dst->has_prim_generated_query_in_rp |= src->has_prim_generated_query_in_rp;
+@@ -6229,8 +6257,8 @@ tu_append_pre_chain(struct tu_cmd_buffer *cmd,
+    tu_cs_add_entries(&cmd->draw_epilogue_cs,
+                      &secondary->pre_chain.draw_epilogue_cs);
+ 
+-   tu_render_pass_state_merge(&cmd->state.rp,
+-                              &secondary->pre_chain.state);
++   tu_render_pass_state_merge(cmd, &cmd->state.rp,
++                              &secondary->pre_chain.state, &cmd->draw_cs);
+    TU_CALLX(cmd->device, tu_clone_trace)(cmd, &cmd->draw_cs, &cmd->rp_trace, &secondary->pre_chain.rp_trace);
+    util_dynarray_append_dynarray(&cmd->fdm_bin_patchpoints,
+                                  &secondary->pre_chain.fdm_bin_patchpoints);
+@@ -6272,8 +6300,8 @@ tu_append_pre_post_chain(struct tu_cmd_buffer *cmd,
+    tu_cs_add_entries(&cmd->draw_epilogue_cs, &secondary->draw_epilogue_cs);
+ 
+    TU_CALLX(cmd->device, tu_clone_trace)(cmd, &cmd->draw_cs, &cmd->rp_trace, &secondary->rp_trace);
+-   tu_render_pass_state_merge(&cmd->state.rp,
+-                              &secondary->state.rp);
++   tu_render_pass_state_merge(cmd, &cmd->state.rp,
++                              &secondary->state.rp, &cmd->draw_cs);
+    util_dynarray_append_dynarray(&cmd->fdm_bin_patchpoints,
+                                  &secondary->fdm_bin_patchpoints);
+ }
+@@ -6381,7 +6409,8 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+             secondary->state.lrz.color_written_with_z_test;
+ 
+          TU_CALLX(cmd->device, tu_clone_trace)(cmd, &cmd->draw_cs, &cmd->rp_trace, &secondary->rp_trace);
+-         tu_render_pass_state_merge(&cmd->state.rp, &secondary->state.rp);
++         tu_render_pass_state_merge(cmd, &cmd->state.rp, &secondary->state.rp,
++                                    &cmd->draw_cs);
+          util_dynarray_append_dynarray(&cmd->fdm_bin_patchpoints,
+                                        &secondary->fdm_bin_patchpoints);
+       } else {
+@@ -8462,6 +8491,16 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+ 
+    tu_emit_cache_flush_renderpass<CHIP>(cmd);
+ 
++   if (cmd->state.raster_order_attachment_access) {
++      rp->has_ordered_draw = true;
++      if (rp->has_unordered_draw) {
++         tu_emit_sysmem_rast_order_flush<CHIP>(cmd, cs);
++         rp->has_unordered_draw = false;
++      }
++   } else {
++      rp->has_unordered_draw = true;
++   }
++
+   if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                   MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
+       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 17bebeb..3c83a07 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -314,6 +314,12 @@ struct tu_render_pass_state
+    bool has_zpass_done_sample_count_write_in_rp;
+    bool disable_gmem;
+    bool sysmem_single_prim_mode;
++   /* Track unordered draws/clears and rasterization-order draws in the current
++    * render pass so sysmem mode flushes CCU -> UCHE before transitioning from
++    * an unordered writer (SINGLE_PRIM_MODE = NO_FLUSH) to an ordered reader.
++    */
++   bool has_unordered_draw;
++   bool has_ordered_draw;
+ 
+    /* This is set if, at any point in the render pass, we were not able to
+     * duplicate the viewport per-view due to the user using multiple viewports
+@@ -778,8 +784,10 @@ tu_attachment_gmem_offset_stencil(struct tu_cmd_buffer *cmd,
+       att->samples;
+ }
+ 
+-void tu_render_pass_state_merge(struct tu_render_pass_state *dst,
+-                                const struct tu_render_pass_state *src);
++void tu_render_pass_state_merge(struct tu_cmd_buffer *cmd,
++                                struct tu_render_pass_state *dst,
++                                const struct tu_render_pass_state *src,
++                                struct tu_cs *cs);
+ 
+ VkResult tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
+                              const VkCommandBufferBeginInfo *pBeginInfo);
+@@ -796,6 +804,10 @@ void tu_emit_cache_flush_ccu(struct tu_cmd_buffer *cmd_buffer,
+                              struct tu_cs *cs,
+                              enum tu_cmd_ccu_state ccu_state);
+ 
++template <chip CHIP>
++void
++tu_emit_sysmem_rast_order_flush(struct tu_cmd_buffer *cmd, struct tu_cs *cs);
++
+ void
+ tu_append_pre_chain(struct tu_cmd_buffer *cmd,
+                     struct tu_cmd_buffer *secondary);

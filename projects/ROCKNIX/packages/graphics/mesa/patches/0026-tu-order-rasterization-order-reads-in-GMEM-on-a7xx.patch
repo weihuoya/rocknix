@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhangwei <zwdreams@gmail.com>
+Date: Thu, 31 Dec 2026 17:05:00 +0800
+Subject: [PATCH] tu: order rasterization-order reads in GMEM on a7xx+
+
+The flush between an unordered draw and a rasterization-order draw is
+emitted in sysmem mode only. On both Adreno 750 (a7xx) and Adreno 840 (a8xx),
+the ordered draw also misses the earlier draw's colour writes in GMEM mode:
+the key popups of the iOS keyboard keep ragged edges and dark squares with
+TU_DEBUG=gmem, and are clean with TU_DEBUG=sysmem.
+
+Emit in GMEM mode what a by-region barrier for an input attachment read does
+in this branch: clean the blit cache, invalidate UCHE and wait for idle.
+Mesa 26.2.4 has no subpass fence, so the strong form is used there.
+
+Backport of the iDroid patch (arrte) for Mesa 26.2.4.
+
+Signed-off-by: zhangwei <zwdreams@gmail.com>
+---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 509cdb0..1a39af7 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6165,13 +6165,13 @@ tu_flush_for_stage(struct tu_cache_state *cache,
+ 
+ template <chip CHIP>
+ void
+-tu_emit_sysmem_rast_order_flush(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
++tu_emit_rast_order_flush(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
+    /* In sysmem mode, a preceding draw without
+     * VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT
+     * runs with SINGLE_PRIM_MODE = NO_FLUSH and leaves writes in the CCU caches.
+     * Flush CCU and invalidate UCHE before an ordered draw reads attachments
+-    * via TP/UCHE; skip completely in GMEM mode.
++    * via TP/UCHE.
+     */
+    tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                           CP_COND_REG_EXEC_0_SYSMEM);
+@@ -6180,8 +6180,22 @@ tu_emit_sysmem_rast_order_flush(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+    tu_cs_emit_wfi(cs);
+    tu_cond_exec_end(cs);
++
++   /* In GMEM mode the CCU writes back to GMEM on its own, but the ordered draw
++    * still reads the attachment through UCHE. On a7xx and a8xx it can start
++    * before the unordered draw's writes have landed, or hit stale GMEM data in
++    * UCHE, so emit what a by-region barrier for an input attachment read would
++    * (matching tu_emit_flushes).
++    */
++   if (CHIP >= A7XX) {
++      tu_cond_exec_start(cs, CP_COND_EXEC_0_RENDER_MODE_GMEM);
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_BLIT_CACHE);
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
++      tu_cs_emit_wfi(cs);
++      tu_cond_exec_end(cs);
++   }
+ }
+-TU_GENX(tu_emit_sysmem_rast_order_flush);
++TU_GENX(tu_emit_rast_order_flush);
+ 
+ void
+ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd,
+@@ -6190,7 +6204,7 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd,
+                            struct tu_cs *cs)
+ {
+    if (dst->has_unordered_draw && src->has_ordered_draw) {
+-      TU_CALLX(cmd->device, tu_emit_sysmem_rast_order_flush)(cmd, cs);
++      TU_CALLX(cmd->device, tu_emit_rast_order_flush)(cmd, cs);
+    }
+    dst->has_ordered_draw |= src->has_ordered_draw;
+    dst->has_unordered_draw =
+@@ -8494,7 +8508,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+    if (cmd->state.raster_order_attachment_access) {
+       rp->has_ordered_draw = true;
+       if (rp->has_unordered_draw) {
+-         tu_emit_sysmem_rast_order_flush<CHIP>(cmd, cs);
++         tu_emit_rast_order_flush<CHIP>(cmd, cs);
+          rp->has_unordered_draw = false;
+       }
+    } else {
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 3c83a07..9562428 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -806,7 +806,7 @@ void tu_emit_cache_flush_ccu(struct tu_cmd_buffer *cmd_buffer,
+ 
+ template <chip CHIP>
+ void
+-tu_emit_sysmem_rast_order_flush(struct tu_cmd_buffer *cmd, struct tu_cs *cs);
++tu_emit_rast_order_flush(struct tu_cmd_buffer *cmd, struct tu_cs *cs);
+ 
+ void
+ tu_append_pre_chain(struct tu_cmd_buffer *cmd,
