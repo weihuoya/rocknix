@@ -1,0 +1,45 @@
+From 97abe5b847b594e6d751783504b1a1e2990507d9 Mon Sep 17 00:00:00 2001
+From: Lakshman Chandu Kondreddy <lkondred@qti.qualcomm.com>
+Date: Wed, 14 Oct 2026 02:38:24 +0000
+Subject: [PATCH] ir3,freedreno: set api_wavesize=IR3_DOUBLE_ONLY for gen6+ compute shaders
+
+GL has no equivalent of ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT.
+Match Turnip's fixed-subgroup-size path: set api_wavesize to
+IR3_DOUBLE_ONLY. so, nir_lower_subgroups bakes GL_SUBGROUP_SIZE_KHR
+as a constant for gl_SubgroupSize, instead of relying on the
+driver param at dispatch time.
+
+The driver param can disagree with GL_SUBGROUP_SIZE_KHR when
+ir3_nir_set_threadsize() downgrades real_wavesize to IR3_SINGLE_ONLY for
+small workgroups (threads_per_wg <= threadsize_base), causing gl_SubgroupSize
+to read 64 while GL_SUBGROUP_SIZE_KHR is 128 on a6xx.
+
+Fixes: KHR-Single-GLES32.subgroups.builtin_var.compute.subgroupsize_compute
+Signed-off-by: Lakshman Chandu Kondreddy <lkondred@qti.qualcomm.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45048>
+
+---
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+--- a/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
++++ b/src/gallium/drivers/freedreno/ir3/ir3_gallium.c
+@@ -269,9 +269,17 @@ ir3_shader_compute_state_create(struct pipe_context *pctx,
+    enum ir3_wavesize_option api_wavesize = IR3_SINGLE_OR_DOUBLE;
+    enum ir3_wavesize_option real_wavesize = IR3_SINGLE_OR_DOUBLE;
+ 
+-   if (ctx->screen->gen >= 6 && !ctx->screen->info->props.supports_double_threadsize) {
+-      api_wavesize = IR3_SINGLE_ONLY;
+-      real_wavesize = IR3_SINGLE_ONLY;
++   if (ctx->screen->gen >= 6) {
++      if (!ctx->screen->info->props.supports_double_threadsize) {
++         api_wavesize = IR3_SINGLE_ONLY;
++         real_wavesize = IR3_SINGLE_ONLY;
++      } else {
++         /* GL has no ALLOW_VARYING_SUBGROUP_SIZE_BIT. Match Turnip's fixed-
++          * subgroup-size path: set api_wavesize to IR3_DOUBLE_ONLY so
++          * nir_lower_subgroups bakes GL_SUBGROUP_SIZE_KHR as a constant.
++          */
++         api_wavesize = IR3_DOUBLE_ONLY;
++      }
+    }
+ 
+    const struct ir3_shader_options ir3_options = {

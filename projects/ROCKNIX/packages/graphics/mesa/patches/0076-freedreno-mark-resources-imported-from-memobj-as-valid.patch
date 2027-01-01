@@ -1,0 +1,38 @@
+From a22624141d9403478dd25361b27bafcd268b072a Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Wed, 16 Dec 2026 09:17:27 -0800
+Subject: [PATCH] freedreno: mark resources imported from memobj as valid
+
+fd_resource_from_memobj() leaves rsc->valid false on imported memory
+objects, unlike fd_resource_from_handle() and zink_resource_from_memobj().
+An external memory object imported via GL_EXT_memory_object_fd can already
+hold data written by another API such as Vulkan.  With rsc->valid false,
+resource_transfer_map() strips PIPE_MAP_READ so
+resource_transfer_map_staging() skips fd_blit_to_staging() and returns a
+zero-filled staging buffer on glReadPixels().
+
+Tested on Adreno X1-85 (Lenovo Yoga Slim 7x) in Chrome 158 on Wayland with
+--enable-features=ForceEnableWebGpuInterop, where 64x64 opaque
+rgba8unorm/bgra8unorm WebGPU canvas toDataURL() readbacks returned
+rgba(0,0,0,0) (0/5) without this commit and pass 5/5 with it.
+
+Fixes: 6bef126c621 ("freedreno: implement pipe screen's resource_from_memobj")
+Cc: mesa-stable
+Assisted-by: LLM
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+(cherry picked from commit 6e570e2e925316753d898656ba0edb3f0d49b9f9)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47669>
+
+---
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -1812,6 +1812,7 @@ fd_resource_from_memobj(struct pipe_screen *pscreen,
+ 
+    /* Share the bo with the memory object. */
+    fd_resource_set_bo(rsc, fd_bo_ref(memobj->bo));
++   rsc->valid = true;
+ 
+    return prsc;
+ }

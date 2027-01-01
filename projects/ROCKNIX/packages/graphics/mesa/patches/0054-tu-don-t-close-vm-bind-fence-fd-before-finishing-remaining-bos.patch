@@ -1,0 +1,69 @@
+From df459e086ef49ab34c01e666f3323743bea74d27 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Sun, 20 Dec 2026 13:30:36 -0800
+Subject: [PATCH] tu: don't close vm_bind_fence_fd before finishing remaining BOs
+
+tu_DestroyDevice() closed device->vm_bind_fence_fd without resetting it
+to -1 before finishing vis_stream_bo, null_accel_struct_bo,
+copy_timestamp_cs_pool, trace_suballoc, and msrtss_*_temporary. If any
+of those BOs existed, their tu_bo_finish() -> tu_map_vm_bind() call
+double-closed the old fd and leaked the new fence fd. tu_CreateDevice()
+also initialized vm_bind_fence_fd = -1 after tu_drm_device_init() and
+did not close it on failure paths.
+
+Initialize device->vm_bind_fence_fd = -1 before tu_drm_device_init(),
+remove the premature close in tu_DestroyDevice(), and close
+dev->vm_bind_fence_fd in msm_device_finish() after all BOs are finished.
+
+Cc: mesa-stable
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+Generated-by: LLM
+(cherry picked from commit c3e169feaede8f285f2da291e640e72d5f343079)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47669>
+
+---
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -2872,6 +2872,7 @@
+    device->instance = physical_device->instance;
+    device->physical_device = physical_device;
+    device->device_idx = device->physical_device->device_count++;
++   device->vm_bind_fence_fd = -1;
+ 
+    result = tu_drm_device_init(device);
+    if (result != VK_SUCCESS) {
+@@ -2906,7 +2907,6 @@
+    u_rwlock_init(&device->dma_bo_lock);
+    u_rwlock_init(&device->vm_bind_fence_lock);
+    pthread_mutex_init(&device->submit_mutex, NULL);
+-   device->vm_bind_fence_fd = -1;
+ 
+    if (physical_device->has_set_iova) {
+       mtx_init(&device->vma_mutex, mtx_plain);
+@@ -3369,9 +3369,6 @@
+ 
+    tu_bo_finish(device, device->global_bo);
+ 
+-   if (device->vm_bind_fence_fd != -1)
+-      close(device->vm_bind_fence_fd);
+-
+    if (device->vis_stream_bo)
+       tu_bo_finish(device, device->vis_stream_bo);
+ 
+diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -301,6 +301,11 @@
+ static void
+ msm_device_finish(struct tu_device *dev)
+ {
++   if (dev->vm_bind_fence_fd != -1) {
++      close(dev->vm_bind_fence_fd);
++      dev->vm_bind_fence_fd = -1;
++   }
++
+    close(dev->fd);
+ }
+ 

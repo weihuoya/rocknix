@@ -1,0 +1,38 @@
+From 5eec0f9beee08db46a98a65217a2e835041ad56b Mon Sep 17 00:00:00 2001
+From: Dhruv Mark Collins <mark@igalia.com>
+Date: Sun, 20 Dec 2026 13:30:32 -0800
+Subject: [PATCH] tu: Use the depth attachment's sample count for imageless FDM offsets
+
+tu_image_init() pads the LRZ buffer of a depth image created with FDM
+offsets, and the tiles of every render pass using the image are capped
+to that padding. An imageless framebuffer can't see the image, so
+tu_CreateFramebuffer() works out the same padding again from the
+attachment's image info, but it took the sample count from the render
+pass's first attachment rather than the depth attachment. The LRZ
+layout, and so the padding, depends on the sample count, so when the two
+differ the framebuffer can allow tiles larger than the image was padded
+for, and shifting the bin grid by up to a tile then reaches past the end
+of its LRZ buffer.
+
+Take the sample count from the depth attachment.
+
+Fixes: c73c737eb25 ("tu/lrz: Try harder to have LRZ fast-clear enabled with FDM offset")
+Signed-off-by: Dhruv Mark Collins <mark@igalia.com>
+Assisted-by: LLM
+(cherry picked from commit f059877396cf35ad7f209ceb9f682857f605db26)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47669>
+
+---
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -4313,7 +4313,7 @@ tu_CreateFramebuffer(VkDevice _device,
+                struct fdl_lrz_fdm_extra_size extra_size =
+                   TU_CALLX(device, fdl6_lrz_get_max_fdm_extra_size)(
+                      device->physical_device->info, image_info->width,
+-                     image_info->height, pass->attachments[0].samples,
++                     image_info->height, pass->attachments[i].samples,
+                      image_info->layerCount);
+                framebuffer->max_tile_w_constraint = extra_size.extra_width;
+                framebuffer->max_tile_h_constraint = extra_size.extra_height;

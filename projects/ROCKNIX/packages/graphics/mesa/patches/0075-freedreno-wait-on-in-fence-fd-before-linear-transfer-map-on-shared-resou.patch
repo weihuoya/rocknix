@@ -1,0 +1,63 @@
+From 506b655f014c1f1f670d08bad2a96b49ba03d37e Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Wed, 16 Dec 2026 09:17:28 -0800
+Subject: [PATCH] freedreno: wait on in_fence_fd before linear transfer_map on shared resources
+
+fd_pipe_fence_server_sync() accumulates imported sync_file and syncobj
+semaphore fences into ctx->in_fence_fd.  Tiled transfers run a staging
+blit whose batch consumes ctx->in_fence_fd via fd_context_switch_to(),
+but direct CPU transfers on linear resources in resource_transfer_map()
+never waited on ctx->in_fence_fd.
+
+When the producer uses explicit sync (such as Turnip with
+GL_EXT_semaphore_fd), resource_busy() sees no implicit dma-resv fence on
+the BO, so glReadPixels() on small linear imported textures races the GPU
+and reads stale zeros.
+
+Wait on ctx->in_fence_fd with sync_wait() before mapping a shared linear
+resource directly on the CPU, honoring PIPE_MAP_DONTBLOCK, and close
+ctx->in_fence_fd once signaled.  Gating on rsc->b.is_shared avoids
+stalling unrelated non-shared uploads while explicit sync is active, and
+covers both imported and exported shared resources.
+
+Tested on Adreno X1-85 (Lenovo Yoga Slim 7x) in Chrome 158 on Wayland with
+--enable-features=ForceEnableWebGpuInterop.  With both commits, WebGPU CTS
+readbackFromWebGPUCanvas onscreenCanvas,snapshot went from 23/36 to 36/36,
+offscreenCanvas,snapshot went from 29/36 to 36/36, and
+copy_contents_from_gpu_context_canvas went from 0/272 to 272/272.
+
+Fixes: 0b98e84e9ba ("freedreno: native fence fd support")
+Cc: mesa-stable
+Assisted-by: LLM
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+(cherry picked from commit dc84c893ca8f4cdd9749d47aa0d1cb3668c2a146)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47669>
+
+---
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -9,6 +9,7 @@
+ #include "util/format/u_format.h"
+ #include "util/format/u_format_rgtc.h"
+ #include "util/format/u_format_zs.h"
++#include "util/libsync.h"
+ #include "util/set.h"
+ #include "util/u_drm.h"
+ #include "util/u_inlines.h"
+@@ -954,6 +955,14 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+          if (ret)
+             return NULL;
+       }
++
++      if (rsc->b.is_shared && ctx->in_fence_fd != -1) {
++         int timeout = (usage & PIPE_MAP_DONTBLOCK) ? 0 : -1;
++         if (sync_wait(ctx->in_fence_fd, timeout))
++            return NULL;
++         close(ctx->in_fence_fd);
++         ctx->in_fence_fd = -1;
++      }
+    }
+ 
+    return resource_transfer_map_unsync(pctx, prsc, level, usage, box, trans);

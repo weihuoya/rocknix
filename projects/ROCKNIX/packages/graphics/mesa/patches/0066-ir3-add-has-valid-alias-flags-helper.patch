@@ -1,0 +1,55 @@
+From a491c4afbb64a17e85aa413dc809e711fa24e167 Mon Sep 17 00:00:00 2001
+From: Job Noorman <jnoorman@igalia.com>
+Date: Tue, 17 Nov 2026 06:51:30 -0800
+Subject: [PATCH] ir3: add has_valid_alias_flags helper
+
+This prevents some duplication between can_alias_src and
+can_alias_srcs_of_def.
+
+Signed-off-by: Job Noorman <jnoorman@igalia.com>
+Fixes: 3fb0f54d706 ("ir3: add support for alias.tex")
+(cherry picked from commit 79cb506512518d76c25c9995a7789c4a6a75321c)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46396>
+
+---
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+index 44d0a99..c5e4be9 100644
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -24,10 +24,20 @@ supports_alias_srcs(struct ir3_instruction *instr)
+    return true;
+ }
+ 
++static bool
++has_valid_alias_flags(struct ir3_register *src)
++{
++   /* We haven't seen any indication that aliasing supports the address
++    * register, nor does it seem important to do so based on how many fossils
++    * it took to find a case of it being attempted during alias setup.
++    */
++   return !(src->flags & (IR3_REG_SHARED | IR3_REG_RELATIV));
++}
++
+ static bool
+ can_alias_src(struct ir3_register *src)
+ {
+-   return is_reg_gpr(src) && !(src->flags & IR3_REG_SHARED);
++   return is_reg_gpr(src) && has_valid_alias_flags(src);
+ }
+ 
+ static bool
+@@ -44,12 +54,8 @@ can_alias_srcs_of_def(struct ir3_register *src)
+       return true;
+    }
+    if (def_instr->opc == OPC_MOV) {
+-      /* We haven't seen any indication that aliasing supports the address
+-       * register, nor does it seem important to do so based on how many fossils
+-       * it took to find a case of it being attempted during alias setup.
+-       */
+       return is_same_type_mov(def_instr, false) &&
+-             !(def_instr->srcs[0]->flags & (IR3_REG_SHARED | IR3_REG_RELATIV));
++             has_valid_alias_flags(def_instr->srcs[0]);
+    }
+ 
+    return false;

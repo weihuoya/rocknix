@@ -1,0 +1,105 @@
+From b8acd368e219a8e1131742027a1db67b0b70312b Mon Sep 17 00:00:00 2001
+From: Cryolitia PukNgae <cryolitia.pukngae@linux.dev>
+Date: Sun, 20 Dec 2026 13:30:30 -0800
+Subject: [PATCH] freedreno/a6xx: synchronize GMEM blits before framebuffer fetch
+
+GMEM loads and fast clears are performed by CP_EVENT_WRITE BLIT
+operations. The clean emitted at tile fini is too late for draws that
+fetch the loaded or cleared attachment through UCHE.
+
+Add the dependency between the load/clear IB and its consumer draw for
+batches using framebuffer fetch. Use SUBPASS_FENCE on A7xx and
+SUBPASS_SLICE_FENCE bracketed by DUMMY_EVENT on A8xx. Emit an explicit
+blit-cache clean only when the fence does not clean resolve writes.
+
+On Adreno 830v1, a native GLES clear/readback/fetch case corrupts a
+linear texture before this change and returns the expected value for
+every pixel afterwards, both with default settings and with GMEM forced.
+
+Fixes: ad90bf0500e ("freedreno/a6xx: Initial a7xx support")
+Generated-by: LLM
+(cherry picked from commit 313d972d9562d0cd2076a05d671ed989c56390c3)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47669>
+
+---
+diff --git a/src/freedreno/common/freedreno_gpu_event.h b/src/freedreno/common/freedreno_gpu_event.h
+index ecc1324..59fec05 100644
+--- a/src/freedreno/common/freedreno_gpu_event.h
++++ b/src/freedreno/common/freedreno_gpu_event.h
+@@ -51,6 +51,8 @@ enum fd_gpu_event : uint32_t {
+     FD_CCU_RESOLVE,
+     FD_LABEL,
+     FD_DUMMY_EVENT,
++    FD_SUBPASS_FENCE,
++    FD_SUBPASS_SLICE_FENCE,
+ 
+     FD_GPU_EVENT_MAX,
+ };
+@@ -126,6 +128,8 @@ constexpr inline struct fd_gpu_event_info fd_gpu_events<chip_range(CHIP >= A7XX)
+     {CCU_RESOLVE, false},             /* FD_CCU_RESOLVE */
+     {DEBUG_LABEL, false},             /* FD_LABEL */
+     {DUMMY_EVENT, false},             /* FD_DUMMY_EVENT */
++    {SUBPASS_FENCE, false},           /* FD_SUBPASS_FENCE */
++    {SUBPASS_SLICE_FENCE, false},     /* FD_SUBPASS_SLICE_FENCE */
+ };
+ 
+ #endif
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+index 1e7e93a..8d4afbd 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+@@ -1737,10 +1737,31 @@ emit_restore_blits(struct fd_batch *batch, fd_cs &cs)
+    }
+ }
+ 
++template <chip CHIP>
++static void
++emit_fbfetch_barrier(struct fd_batch *batch, fd_cs &cs)
++{
++   struct fd_context *ctx = batch->ctx;
++
++   /* Complete GMEM BLIT writes before framebuffer-fetch reads. */
++   if (!ctx->screen->info->props.subpass_fence_cleans_resolve)
++      fd6_event_write<CHIP>(ctx, cs, FD_CCU_CLEAN_BLIT_CACHE);
++
++   if (CHIP >= A8XX) {
++      fd6_event_write<CHIP>(ctx, cs, FD_DUMMY_EVENT);
++      fd6_event_write<CHIP>(ctx, cs, FD_SUBPASS_SLICE_FENCE);
++      fd6_event_write<CHIP>(ctx, cs, FD_DUMMY_EVENT);
++   } else {
++      fd6_event_write<CHIP>(ctx, cs, FD_SUBPASS_FENCE);
++   }
++}
++
+ template <chip CHIP>
+ static void
+ prepare_tile_setup(struct fd_batch *batch)
+ {
++   const bool fb_read = CHIP >= A7XX && (batch->gmem_reason & FD_GMEM_FB_READ);
++
+    if (batch->restore) {
+       batch->tile_loads =
+          fd_submit_new_ringbuffer(batch->submit, 0x1000, FD_RINGBUFFER_STREAMING);
+@@ -1749,6 +1769,12 @@ prepare_tile_setup(struct fd_batch *batch)
+ 
+       set_blit_scissor(batch, cs);
+       emit_restore_blits<CHIP>(batch, cs);
++
++      const auto *first =
++         list_first_entry(&batch->subpasses, struct fd_batch_subpass, node);
++      if (fb_read && (batch->restore & FD_BUFFER_COLOR) &&
++          !(first->fast_cleared & FD_BUFFER_COLOR))
++         emit_fbfetch_barrier<CHIP>(batch, cs);
+    }
+ 
+    foreach_subpass (subpass, batch) {
+@@ -1762,6 +1788,8 @@ prepare_tile_setup(struct fd_batch *batch)
+ 
+       set_blit_scissor(batch, cs);
+       emit_subpass_clears<CHIP>(batch, cs, subpass);
++      if (fb_read && (subpass->fast_cleared & FD_BUFFER_COLOR))
++         emit_fbfetch_barrier<CHIP>(batch, cs);
+    }
+ }
+ 

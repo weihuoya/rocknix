@@ -1,0 +1,37 @@
+From 9732ae5feac6de8fc000b9567bfdaede9e428d63 Mon Sep 17 00:00:00 2001
+From: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Date: Sun, 20 Dec 2026 13:30:32 -0800
+Subject: [PATCH] freedreno/drm: close the fd opened by fd_device_open()
+
+fd_device_open() opens the render node itself, but never hands the fd
+to anyone. The device was not marked with closefd, so fd_device_del()
+left the fd open, and nothing closed it when fd_device_new() failed.
+
+Set closefd on success, as fd_device_new_dup() already does, and close
+the fd when device creation fails.
+
+Fixes: 9ea36968d3f ("freedreno/drm: Add fd_device_open() helper")
+Signed-off-by: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Assisted-by: LLM
+(cherry picked from commit 9a0035bb7a45ff92139749f70d6ce6ffd2ca5be6)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47669>
+
+---
+diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
+--- a/src/freedreno/drm/freedreno_device.c
++++ b/src/freedreno/drm/freedreno_device.c
+@@ -159,7 +159,12 @@ fd_device_open(void)
+    if (fd < 0)
+       return NULL;
+ 
+-   return fd_device_new(fd);
++   struct fd_device *dev = fd_device_new(fd);
++   if (dev)
++      dev->closefd = true;
++   else
++      close(fd);
++   return dev;
+ }
+ 
+ struct fd_device *

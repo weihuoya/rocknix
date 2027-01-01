@@ -1,0 +1,38 @@
+From b859f564cd830a496a71a1f1ba039a9f515f54ee Mon Sep 17 00:00:00 2001
+From: Karmjit Mahil <karmjit.mahil@igalia.com>
+Date: Wed, 25 Nov 2026 10:26:13 +0100
+Subject: [PATCH] tu: Update input attachment idx when MSRTSS internal is used
+
+The color/depth/stencil attachment indices were updated to the internal
+attachment used by MSRTSS, but the input attachment indices weren't.
+`tu_CmdSetRenderingInputAttachmentIndicesKHR()` handled this correctly, so
+if the function was called then everything would be fine, which is why
+CTS isn't catching this, but if the indecies are left to their defaults,
+this issue would show up.
+
+Fixes: f6c7f16322de ("tu: Implement VK_EXT_multisampled_render_to_single_sampled")
+Signed-off-by: Karmjit Mahil <karmjit.mahil@igalia.com>
+(cherry picked from commit 793bc53b92cb4fcb82a6a376aa796a349453f799)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46724>
+
+---
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -1776,6 +1776,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+                                VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                VK_ATTACHMENT_STORE_OP_DONT_CARE);
+             subpass->color_attachments[i].attachment = att_idx;
++            subpass->input_attachments[i + TU_DYN_INPUT_ATT_OFFSET].attachment = att_idx;
+             att->will_be_resolved =
+                att_info->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+          }
+@@ -1812,6 +1813,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
+                att->resolve_views = 0;
+                att->user_att = subpass->depth_stencil_attachment.attachment;
+                subpass->depth_stencil_attachment.attachment = att_idx;
++               subpass->input_attachments[0].attachment = att_idx;
+                att->will_be_resolved =
+                   (info->pDepthAttachment &&
+                    info->pDepthAttachment->imageView &&

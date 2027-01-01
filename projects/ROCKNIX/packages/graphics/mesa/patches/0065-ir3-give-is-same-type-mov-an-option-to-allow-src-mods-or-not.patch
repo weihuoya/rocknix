@@ -1,0 +1,137 @@
+From 939b4edf8430953cb8af4b9c95e4cd7bf9f9d79d Mon Sep 17 00:00:00 2001
+From: Emma Anholt <anholt@igalia.com>
+Date: Tue, 17 Nov 2026 06:51:29 -0800
+Subject: [PATCH] ir3: Give is_same_type_mov() an option to allow src mods or not.
+
+3/5 callers don't want src mods, and one of them had actually been missed.
+The checks in the callers were going to get worse with BNOT folding.
+
+(cherry picked from commit 1e24fd20a9b34e62086db5fdc5cc5fee5f655003)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46396>
+
+---
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+index faa0f80..c67eda0 100644
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -1085,10 +1085,10 @@ is_same_type_reg(struct ir3_register *dst, struct ir3_register *src)
+ 
+ /* Is it a non-transformative (ie. not type changing) mov?  This can
+  * also include absneg.s/absneg.f, which for the most part can be
+- * treated as a mov (single src argument).
++ * treated as a mov (single src argument) with source modifiers.
+  */
+ static inline bool
+-is_same_type_mov(struct ir3_instruction *instr)
++is_same_type_mov(struct ir3_instruction *instr, bool allow_src_mods)
+ {
+    struct ir3_register *dst;
+ 
+@@ -1104,6 +1104,8 @@ is_same_type_mov(struct ir3_instruction *instr)
+       break;
+    case OPC_ABSNEG_F:
+    case OPC_ABSNEG_S:
++      if (!allow_src_mods)
++         return false;
+       if (instr->flags & IR3_INSTR_SAT)
+          return false;
+       /* If the type of dest reg and src reg are different,
+@@ -1127,6 +1129,12 @@ is_same_type_mov(struct ir3_instruction *instr)
+    if (dst->flags & (IR3_REG_RELATIV | IR3_REG_ARRAY))
+       return false;
+ 
++   if (!allow_src_mods &&
++       (instr->srcs[0]->flags &
++        (IR3_REG_FABS | IR3_REG_FNEG | IR3_REG_SABS | IR3_REG_SNEG |
++         IR3_REG_BNOT)))
++      return false;
++
+    return true;
+ }
+ 
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+index 12d6560..44d0a99 100644
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -48,7 +48,7 @@ can_alias_srcs_of_def(struct ir3_register *src)
+        * register, nor does it seem important to do so based on how many fossils
+        * it took to find a case of it being attempted during alias setup.
+        */
+-      return is_same_type_mov(def_instr) &&
++      return is_same_type_mov(def_instr, false) &&
+              !(def_instr->srcs[0]->flags & (IR3_REG_SHARED | IR3_REG_RELATIV));
+    }
+ 
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index 792b7e1..5617ad5 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -1284,7 +1284,8 @@ emit_intrinsic_load_ubo(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+ 
+    /* First src is ubo index, which could either be an immed or not: */
+    src0 = ir3_get_src(ctx, &intr->src[0])[0];
+-   if (is_same_type_mov(src0) && (src0->srcs[0]->flags & IR3_REG_IMMED)) {
++   if (is_same_type_mov(src0, false) &&
++       (src0->srcs[0]->flags & IR3_REG_IMMED)) {
+       base_lo = create_uniform(b, ubo + (src0->srcs[0]->iim_val * ptrsz));
+       base_hi = create_uniform(b, ubo + (src0->srcs[0]->iim_val * ptrsz) + 1);
+    } else {
+diff --git a/src/freedreno/ir3/ir3_cp.c b/src/freedreno/ir3/ir3_cp.c
+index 6fd9955..8ed99d0 100644
+--- a/src/freedreno/ir3/ir3_cp.c
++++ b/src/freedreno/ir3/ir3_cp.c
+@@ -44,7 +44,7 @@ static bool
+ is_eligible_mov(struct ir3_instruction *instr,
+                 struct ir3_instruction *dst_instr, bool allow_flags)
+ {
+-   if (is_same_type_mov(instr)) {
++   if (is_same_type_mov(instr, allow_flags)) {
+       struct ir3_register *dst = instr->dsts[0];
+       struct ir3_register *src = instr->srcs[0];
+       struct ir3_instruction *src_instr = ssa(src);
+@@ -62,11 +62,6 @@ is_eligible_mov(struct ir3_instruction *instr,
+       if (src->flags & IR3_REG_ARRAY)
+          return false;
+ 
+-      if (!allow_flags)
+-         if (src->flags & (IR3_REG_FABS | IR3_REG_FNEG | IR3_REG_SABS |
+-                           IR3_REG_SNEG | IR3_REG_BNOT))
+-            return false;
+-
+       return true;
+    }
+    return false;
+@@ -369,7 +364,8 @@ reg_cp(struct ir3_cp_ctx *ctx, struct ir3_instruction *instr,
+       } else if (try_swap_cat3_two_srcs(instr, n, new_flags)) {
+          return true;
+       }
+-   } else if ((is_same_type_mov(src) || is_const_mov(src) || is_const_vec(src)) &&
++   } else if ((is_same_type_mov(src, true) || is_const_mov(src) ||
++               is_const_vec(src)) &&
+               /* cannot collapse const/immed/etc into control flow: */
+               opc_cat(instr->opc) != 0) {
+       /* immed/const/etc cases, which require some special handling: */
+diff --git a/src/freedreno/ir3/ir3_postsched.c b/src/freedreno/ir3/ir3_postsched.c
+index a817dea..3a2bd57 100644
+--- a/src/freedreno/ir3/ir3_postsched.c
++++ b/src/freedreno/ir3/ir3_postsched.c
+@@ -775,7 +775,7 @@ sched_block(struct ir3_postsched_ctx *ctx, struct ir3_block *block)
+ static bool
+ is_self_mov(struct ir3_instruction *instr)
+ {
+-   if (!is_same_type_mov(instr))
++   if (!is_same_type_mov(instr, false))
+       return false;
+ 
+    if (instr->dsts[0]->num != instr->srcs[0]->num)
+@@ -788,8 +788,7 @@ is_self_mov(struct ir3_instruction *instr)
+       return false;
+ 
+    if (instr->srcs[0]->flags &
+-       (IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_RELATIV | IR3_REG_FNEG |
+-        IR3_REG_FABS | IR3_REG_SNEG | IR3_REG_SABS | IR3_REG_BNOT))
++       (IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_RELATIV))
+       return false;
+ 
+    return true;

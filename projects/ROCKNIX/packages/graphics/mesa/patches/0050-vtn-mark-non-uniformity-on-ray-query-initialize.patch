@@ -1,0 +1,23 @@
+From ff8aca0caa8a32573475bc6e7819ef4ef6930a76 Mon Sep 17 00:00:00 2001
+From: Connor Abbott <cwabbott0@gmail.com>
+Date: Thu, 17 Sep 2026 16:00:00 -0400
+Subject: [PATCH] vtn: Mark non-uniformity on ray query initialize
+
+Reviewed-by: Konstantin Seurer <konstantin.seurer@gmail.com>
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44539>
+
+---
+
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -6914,6 +6914,8 @@ vtn_handle_ray_query_intrinsic(struct vtn_builder *b, SpvOp opcode,
+       /* The sources are in the same order in the NIR intrinsic */
+       for (unsigned i = 0; i < 8; i++)
+          intrin->src[i] = nir_src_for_ssa(vtn_ssa_value(b, w[i + 1])->def);
++      if (vtn_value_is_non_uniform(b, vtn_untyped_value(b, w[2])))
++         nir_intrinsic_set_access(intrin, ACCESS_NON_UNIFORM);
+       nir_builder_instr_insert(&b->nb, &intrin->instr);
+       break;
+    }

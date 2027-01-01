@@ -1,0 +1,29 @@
+From a78e4393b0af956e174d5596ff717e6e3a8d5262 Mon Sep 17 00:00:00 2001
+From: Job Noorman <jnoorman@igalia.com>
+Date: Tue, 17 Nov 2026 06:51:31 -0800
+Subject: [PATCH] ir3: don't create aliases for array srcs
+
+This is not supported by alias.tex.
+
+Fixes a validation error in Enshrouded.
+
+Signed-off-by: Job Noorman <jnoorman@igalia.com>
+Fixes: 3fb0f54d706 ("ir3: add support for alias.tex")
+(cherry picked from commit 1446d7f9e755475745419617147f0979c92903d9)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46396>
+
+---
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+index 3db61b1..0d455cd 100644
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -31,7 +31,7 @@ has_valid_alias_flags(struct ir3_register *src)
+     * register, nor does it seem important to do so based on how many fossils
+     * it took to find a case of it being attempted during alias setup.
+     */
+-   return !(src->flags & (IR3_REG_SHARED | IR3_REG_RELATIV));
++   return !(src->flags & (IR3_REG_SHARED | IR3_REG_RELATIV | IR3_REG_ARRAY));
+ }
+ 
+ static bool

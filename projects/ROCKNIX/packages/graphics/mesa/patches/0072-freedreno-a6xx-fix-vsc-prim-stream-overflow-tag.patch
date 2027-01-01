@@ -1,0 +1,34 @@
+From be7b8f8ac2ed77dd9a7e14a5b268c96c1f3efafe Mon Sep 17 00:00:00 2001
+From: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+Date: Thu, 03 Dec 2026 08:52:55 -0800
+Subject: [PATCH] freedreno/a6xx: Fix VSC prim stream overflow tag
+
+The conversion to the new cs builders changed the VSC_PRIM_STRM
+overflow write from 3 + pitch to 1 + pitch, so check_vsc_overflow()
+decodes a prim stream overflow as a draw stream overflow. The draw
+stream is grown instead, until its pitch exceeds the prim pitch and the
+overflow is dismissed as stale, so the prim stream never grows.
+
+Indirect and tess/GS draws skip the CPU-side size estimate, and the
+estimate can be too small for direct draws as well, so both can hit it.
+
+Fixes: 3ddcf8ab92a1 ("freedreno/a6xx: Convert gallium to new cs builders")
+Assisted-by: LLM
+Signed-off-by: Tupili Krishna Gowtham Reddy <tupilikr@qti.qualcomm.com>
+(cherry picked from commit c51e70c3ff1e410cc4a9507fca5f6ba491be68e1)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47078>
+
+---
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+@@ -800,7 +800,7 @@ emit_vsc_overflow_test(struct fd_batch *batch)
+          ))
+          .add(CP_COND_WRITE5_4(.mask = ~0))
+          .add(CP_COND_WRITE5_WRITE_ADDR(control_ptr(fd6_ctx, vsc_overflow)))
+-         .add(CP_COND_WRITE5_7(.write_data = 1 + fd6_ctx->vsc_prim_strm_pitch));
++         .add(CP_COND_WRITE5_7(.write_data = 3 + fd6_ctx->vsc_prim_strm_pitch));
+    }
+ 
+    fd_pkt7(cs, CP_WAIT_MEM_WRITES, 0);

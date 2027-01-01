@@ -1,0 +1,32 @@
+From 5efaa4a7225ea9131897d4f000ae2e2660efdd7f Mon Sep 17 00:00:00 2001
+From: Connor Abbott <cwabbott0@gmail.com>
+Date: Fri, 4 Sep 2026 18:04:03 -0400
+Subject: [PATCH] freedreno: Add subpass_fence_cleans_resolve property
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44348>
+
+---
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -491,6 +491,9 @@
+ 
+       uint32_t max_texel_buffer_range_elements;
+       uint32_t max_storage_buffer_range_bytes;
++
++      /* On a750+ SUBPASS_FENCE also implicitly does CCU_RESOLVE_CLEAN */
++      bool subpass_fence_cleans_resolve;
+    } props;
+ };
+ 
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -892,6 +892,7 @@
+         max_draw_states = 64,
+         has_64b_image_atomics = True,
+         has_implicit_fragface_fragcoord_ij_linear = True,
++        subpass_fence_cleans_resolve = True,
+     )
+ 
+ a730_magic_regs = dict(

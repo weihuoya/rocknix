@@ -1,0 +1,55 @@
+From 1f8b2a7d66c91634dcf180b3b896108829f38729 Mon Sep 17 00:00:00 2001
+From: Job Noorman <jnoorman@igalia.com>
+Date: Tue, 17 Nov 2026 06:51:30 -0800
+Subject: [PATCH] ir3: check src flags of aliased collects
+
+We assumed that checking the dst flags of collects is enough because the
+only src flags we'd reject were SHARED (which is equal for the dst) and
+RELATIVE (impossible for collect srcs). However, we also have to check
+for ARRAY and that is possible for collect srcs to have so we have to
+start checking those.
+
+Signed-off-by: Job Noorman <jnoorman@igalia.com>
+Fixes: 3fb0f54d706 ("ir3: add support for alias.tex")
+(cherry picked from commit 2bbd85f5484dac24b9e41ea1af8469a0af879f93)
+
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46396>
+
+---
+diff --git a/src/freedreno/ir3/ir3_alias.c b/src/freedreno/ir3/ir3_alias.c
+index c5e4be9..3db61b1 100644
+--- a/src/freedreno/ir3/ir3_alias.c
++++ b/src/freedreno/ir3/ir3_alias.c
+@@ -43,22 +43,24 @@ can_alias_src(struct ir3_register *src)
+ static bool
+ can_alias_srcs_of_def(struct ir3_register *src)
+ {
+-   if (!can_alias_src(src)) {
++   if (!can_alias_src(src) || !(src->flags & IR3_REG_SSA)) {
+       return false;
+    }
+ 
+-   assert(src->flags & IR3_REG_SSA);
+    struct ir3_instruction *def_instr = src->def->instr;
+ 
+-   if (def_instr->opc == OPC_META_COLLECT) {
+-      return true;
++   if (def_instr->opc != OPC_MOV && def_instr->opc != OPC_META_COLLECT) {
++      return false;
+    }
+-   if (def_instr->opc == OPC_MOV) {
+-      return is_same_type_mov(def_instr, false) &&
+-             has_valid_alias_flags(def_instr->srcs[0]);
++
++   foreach_src (def_src, def_instr) {
++      if (!has_valid_alias_flags(def_src)) {
++         return false;
++      }
+    }
+ 
+-   return false;
++   return def_instr->opc == OPC_META_COLLECT ||
++          is_same_type_mov(def_instr, false);
+ }
+ 
+ static bool
