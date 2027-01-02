@@ -38,16 +38,203 @@ jobs:
     steps:
       - name: Clone llama.cpp
         run: |
-          git clone --depth 1 --branch "${REF}" https://github.com/ggml-org/llama.cpp.git llama.cpp
+          for i in 1 2 3; do
+            git clone --depth 1 --branch "${REF}" https://github.com/ggml-org/llama.cpp.git llama.cpp && break
+            rm -rf llama.cpp
+            sleep 3
+          done
+          test -d llama.cpp/.git
           git -C llama.cpp rev-parse --short HEAD
 
-      # 上游 #30423 已并入 master:GGML_HEXAGON_POWER_MODE(8 档 DCVS/HMX 电源档)开箱可用,
-      # 但上游默认档 burst 锁 MAX corner 且关 DCVS,SM8550 满载触发 PMIC 级整机复位;
-      # high_power_saver(SVS+..NOM)也在 6e66cb5 上被 reme 索引批次击穿过(2026-10-15)。
-      # 本补丁只留 SM8550 特有改动:默认档与未知值回退钳到 power_saver(SVS~SVS+,生产档),
-      # low_balanced 及以上 v3 槽位全部钳到 high_power_saver 同值(任何 GGML_HEXAGON_POWER_MODE
-      # 取值都不会超过该区间),另保留 DCVS_v2 实验槽位 dcvs2nomp/dcvs2turbo(仿 QNN 投票形态,
-      # 稳定性按构建逐一重测,9d7d504 与 6e66cb5 上均被负载击穿过)。
+      # 上游未合并的小补丁内嵌生产代码段(避免在线下载 PR diff 出现 502),全部 --check 通过才应用;
+      # 上游合入后移除对应段,master 漂移冲突时 fail closed。
+      - name: Apply pinned upstream Hexagon fixes
+        run: |
+          set -e
+          # PR #36494(head b9f24a8be18e):64 个 DSP mmap 槽的 uint64_t 复用掩码与槽位容量逐出
+          cat > /tmp/hex-pr-36494.patch <<'EOF'
+          diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+          index 2f5de99c6ee2..683a1a3aeaa8 100644
+          --- a/ggml/src/ggml-hexagon/htp/main.c
+          +++ b/ggml/src/ggml-hexagon/htp/main.c
+          @@ -1126,7 +1126,7 @@ static int execute_op(struct htp_ops_context * octx) {
+               return HTP_STATUS_NO_SUPPORT;
+           }
+           
+          -static inline bool reuse_buf(struct htp_context *ctx, uint32_t *m_reuse, struct htp_buf_desc *b) {
+          +static inline bool reuse_buf(struct htp_context *ctx, uint64_t *m_reuse, struct htp_buf_desc *b) {
+               if (b->fd == ctx->shm.fd) {
+                   b->base = ctx->shm.base;
+                   return true;
+          @@ -1138,7 +1138,7 @@ static inline bool reuse_buf(struct htp_context *ctx, uint32_t *m_reuse, struct
+                   struct htp_mmap *m = ctx->mmap + i;
+                   if (m->size && m->fd == b->fd && m->flags == b->flags) {
+                       b->base   = m->base;
+          -            *m_reuse |= (1 << i);
+          +            *m_reuse |= UINT64_C(1) << i;
+                       return true;
+                   }
+               }
+          @@ -1185,7 +1185,8 @@ static inline bool mmap_buf(struct htp_context *ctx, struct htp_buf_desc *b) {
+           }
+           
+           static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uint32_t n_bufs) {
+          -    uint32_t m_reuse = 0; // mmap reuse mask (index from ctx->mmap array)
+          +    static_assert(HTP_MAX_MMAPS <= 64, "m_reuse needs one bit per mapping");
+          +    uint64_t m_reuse = 0; // mmap reuse mask (index from ctx->mmap array)
+               uint32_t b_reuse = 0; // buf reuse count
+           
+               uint64_t m_vmem  = 0; // mapped vmem
+          @@ -1204,8 +1205,10 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+           
+               if (b_reuse == n_bufs) return; // all bufs reuse existing mappings
+           
+          -    // See how much vmem we have mmaped right now
+          +    // Extended mappings use slots but do not count against the vmem limit.
+          +    uint32_t occupied = 0;
+               for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
+          +        occupied += ctx->mmap[i].size != 0;
+                   if (!(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
+                       m_vmem += ctx->mmap[i].size;
+                   }
+          @@ -1214,10 +1217,10 @@ static void prep_op_bufs(struct htp_context *ctx, struct htp_buf_desc *bufs, uin
+               FARF(HIGH, "prep-bufs : pass1 mmap-vmem %zu extra-vmem %zu max-vmem %zu : n-bufs %u b-reuse %u",
+                       (size_t) m_vmem, (size_t) e_vmem, (size_t) ctx->max_vmem, n_bufs, b_reuse);
+           
+          -    if ((m_vmem + e_vmem) > ctx->max_vmem) {
+          +    if (m_vmem + e_vmem > ctx->max_vmem || n_bufs - b_reuse > HTP_MAX_MMAPS - occupied) {
+                   // Drop unused mappings
+                   for (uint32_t i=0; i < HTP_MAX_MMAPS; i++) {
+          -            bool used = m_reuse & (1<<i);
+          +            bool used = (m_reuse & (UINT64_C(1) << i)) != 0;
+                       if (!used && !(ctx->mmap[i].flags & HTP_BUF_EXTENDED)) {
+                           drop_mmap(ctx, ctx->mmap + i);
+                       }
+          EOF
+
+          # PR #36161(head e68200117481):host/跨后端读清前 flush_sync,权重原地 tiling 仅限 HTP buft
+          cat > /tmp/hex-pr-36161.patch <<'EOF'
+          diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          index 39d566078768..f75c886a929f 100644
+          --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          @@ -716,6 +716,7 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
+                                                              size_t                size) {
+               auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
+               auto sess = sbuf->sess;
+          +    sess->flush_sync();
+               const uint32_t flags = ggml_hexagon_tensor_get_flags(tensor);
+           
+               HEX_VERBOSE("ggml-hex: %s get-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
+          @@ -786,6 +787,7 @@ static void ggml_backend_hexagon_buffer_get_tensor_2d(ggml_backend_buffer_t buff
+                                                                 size_t                stride_data) {
+               auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
+               auto sess = sbuf->sess;
+          +    sess->flush_sync();
+               const uint32_t flags = ggml_hexagon_tensor_get_flags(tensor);
+           
+               HEX_VERBOSE("ggml-hex: %s get-tensor-2d %s : data %p offset %zu size %zu n_copies %zu stride_tensor %zu stride_data %zu usage %d\n",
+          @@ -851,6 +853,7 @@ static void ggml_backend_hexagon_buffer_set_tensor_n(ggml_backend_buffer_t buffe
+           static void ggml_backend_hexagon_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+               auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
+               auto sess = sbuf->sess;
+          +    sess->flush_sync();
+               HEX_VERBOSE("ggml-hex: %s clear-buff base %p size %zu\n", sess->c_name(), (void *) sbuf->base(), sbuf->size());
+               memset(sbuf->base(), value, sbuf->size());
+           }
+          @@ -897,12 +900,14 @@ static void ggml_backend_hexagon_host_buffer_get_tensor(ggml_backend_buffer_t bu
+                                                                   void *                data,
+                                                                   size_t                offset,
+                                                                   size_t                size) {
+          +    auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
+          +    sbuf->sess->flush_sync();
+          +
+               if (htp_tensor_is_stored_f16(tensor)) {
+                   htp_unpack_tensor_lowered_f16(data, tensor, offset, size);
+                   return;
+               }
+               memcpy(data, (const char *) tensor->data + offset, size);
+          -    GGML_UNUSED(buffer);
+           }
+           
+           static void ggml_backend_hexagon_host_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
+          @@ -1265,6 +1270,10 @@ static ggml_backend_buffer_type_i ggml_backend_hexagon_host_buffer_type_interfac
+               /* .is_host             = */ ggml_backend_hexagon_host_buffer_type_is_host,
+           };
+           
+          +bool htp_buft_is_hexagon(ggml_backend_buffer_type_t buft) {
+          +    return buft && buft->iface.get_name == ggml_backend_hexagon_buffer_type_name;
+          +}
+          +
+           ggml_backend_hexagon_device_context::ggml_backend_hexagon_device_context(int dev_id, const ggml_hexagon_device_config & config, ggml_backend_dev_t dev)
+               : dev_id(dev_id), config(config), dev(dev) {
+               buffer_type.device  = dev;
+          diff --git a/ggml/src/ggml-hexagon/htp-common.h b/ggml/src/ggml-hexagon/htp-common.h
+          index 7c48233cd966..cc52372612e4 100644
+          --- a/ggml/src/ggml-hexagon/htp-common.h
+          +++ b/ggml/src/ggml-hexagon/htp-common.h
+          @@ -118,6 +118,9 @@ static inline struct ggml_tensor htp_tensor_lower_f16(const struct ggml_tensor *
+               return m;
+           }
+           
+          +// true if the buffer type was created by this backend (any HTP device, incl. virtual ones)
+          +bool htp_buft_is_hexagon(ggml_backend_buffer_type_t buft);
+          +
+           static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
+               if (opt_rt_repack == 0) {
+                   return false;
+          @@ -127,7 +130,8 @@ static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
+               }
+               if (t->buffer) {
+                   if (ggml_backend_buft_is_host(t->buffer->buft) ||
+          -            ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+          +            ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+          +            !htp_buft_is_hexagon(t->buffer->buft)) {
+                       return false;
+                   }
+               }
+          EOF
+
+          # PR #34583(head 2d3be1388185,仅生产代码 hunk):映射异常转为 graph_compute 返回 FAILED
+          cat > /tmp/hex-pr-34583.patch <<'EOF'
+          diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          index 39d566078768..a86b77739b89 100644
+          --- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          +++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+          @@ -2757,8 +2757,18 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+           
+               // Cache only the solved/fused/lowered opnodes, not serialized opbatches.
+               // Serialized batch caching breaks down on multi-split graphs and complicates buffer lifetime.
+          -    for (const auto & node : sess->cached_nodes) {
+          -        sess->enqueue_op(node);
+          +    try {
+          +        for (const auto & node : sess->cached_nodes) {
+          +            sess->enqueue_op(node);
+          +        }
+          +        // Map the buffers here: synchronize() cannot return a mapping error
+          +        sess->mmap_buffers();
+          +    } catch (const std::exception & exc) {
+          +        GGML_LOG_ERROR("ggml-hex: %s graph-compute failed: %s\n", sess->c_name(), exc.what());
+          +        // Drop the ops not yet queued and wait for the queued ones; a later graph retries the mapping
+          +        sess->op_batch->reset();
+          +        sess->flush_pending();
+          +        return GGML_STATUS_FAILED;
+               }
+           
+               if (sess->last_error > HTP_STATUS_OK) {
+          EOF
+
+          cd llama.cpp
+          for p in /tmp/hex-pr-36494.patch /tmp/hex-pr-36161.patch /tmp/hex-pr-34583.patch; do
+            echo "==> applying $p"
+            git apply --check "$p"
+            git apply "$p"
+          done
+
+      # 上游 #30423 已并入 master:GGML_HEXAGON_POWER_MODE 选档开箱可用,但默认 burst 锁 MAX 必复位;
+      # high_power_saver(SVS+..NOM)和 dcvs2nomp 也都被 ReMe 索引批次击穿复位过。
+      # 默认档与未知值回退、以及所有命名 v3 高档(low_balanced..burst)统一钳到 power_saver(SVS~SVS+),
+      # 防止误设 GGML_HEXAGON_POWER_MODE 进入 hps。dcvs2nomp/dcvs2turbo 实验槽位仅限显式受控 bench。
       # 打不上必须 fail,不能放出未打补丁的构建。
       - name: Apply SM8550 power-mode patch
         run: |
@@ -134,16 +321,16 @@ jobs:
           -        .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_MAX,
           -        .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
           -    },
-          +    [HTP_POWER_MODE_LOW_BALANCED] =   /* SM8550 钳位:原值 NOM..NOM+ 实测整机复位 */
-          +        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_NOM, HAP_DCVS_EXP_VCORNER_SVS_L2),
-          +    [HTP_POWER_MODE_BALANCED] =   /* SM8550 钳位 */
-          +        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_NOM, HAP_DCVS_EXP_VCORNER_SVS_L2),
-          +    [HTP_POWER_MODE_HIGH_PERFORMANCE] =   /* SM8550 钳位 */
-          +        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_NOM, HAP_DCVS_EXP_VCORNER_SVS_L2),
-          +    [HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE] =   /* SM8550 钳位 */
-          +        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_NOM, HAP_DCVS_EXP_VCORNER_SVS_L2),
-          +    [HTP_POWER_MODE_BURST] =   /* SM8550 钳位:锁 MAX 实测整机复位,与 sustained 同值 */
-          +        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_VCORNER_NOM, HAP_DCVS_EXP_VCORNER_SVS_L2),
+          +    [HTP_POWER_MODE_LOW_BALANCED] =   /* SM8550:原高档实测复位,统一钳到 power_saver */
+          +        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_EXP_VCORNER_SVS),
+          +    [HTP_POWER_MODE_BALANCED] =   /* SM8550:统一钳到 power_saver */
+          +        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_EXP_VCORNER_SVS),
+          +    [HTP_POWER_MODE_HIGH_PERFORMANCE] =   /* SM8550:统一钳到 power_saver */
+          +        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_EXP_VCORNER_SVS),
+          +    [HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE] =   /* SM8550:统一钳到 power_saver */
+          +        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_EXP_VCORNER_SVS),
+          +    [HTP_POWER_MODE_BURST] =   /* SM8550:统一钳到 power_saver */
+          +        HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_EXP_VCORNER_SVS),
           +};
           +
           +// DCVS_v2 实验槽位的档位(复用同一结构;core min/target/max 映射 dcvs_params)
@@ -234,7 +421,17 @@ jobs:
           }
           git apply /tmp/llama-hexagon-power-mode.patch
           grep -n 'opt_power_mode = HTP_POWER_MODE_' ggml/src/ggml-hexagon/ggml-hexagon.cpp | head -2
-          grep -c 'HTP_POWER_MODE_DCVS2' ggml/src/ggml-hexagon/htp/main.c
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          main = Path("ggml/src/ggml-hexagon/htp/main.c").read_text()
+          block = main.split("htp_power_profiles[HTP_POWER_MODE_COUNT] = {", 1)[1].split("};", 1)[0]
+          expected = "HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS, HAP_DCVS_VCORNER_SVS_PLUS, HAP_DCVS_EXP_VCORNER_SVS)"
+          for mode in ("POWER_SAVER", "LOW_BALANCED", "BALANCED", "HIGH_PERFORMANCE", "SUSTAINED_HIGH_PERFORMANCE", "BURST"):
+              m = re.search(rf"\[HTP_POWER_MODE_{mode}\]\s*=[^\n]*\n\s*(HTP_POWER_PROFILE_ENTRY\([^\n]+\)),", block)
+              assert m and m.group(1) == expected, (mode, m.group(1) if m else None)
+          assert "opt_power_mode = HTP_POWER_MODE_POWER_SAVER" in Path("ggml/src/ggml-hexagon/ggml-hexagon.cpp").read_text()
+          PY
 
       # 上游 #30854(2026-10-20)把工具链基线升到 v0.8(Hexagon SDK 6.7 / tools 21.0.04,
       # 新增 htp-v85),新 HVX 代码(Q6_Vsf_equals_Vw / Q6_Vhf_equals_Vh 等)在 v0.7 的
